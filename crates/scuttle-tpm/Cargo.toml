@@ -1,0 +1,15 @@
+[package]
+name = "scuttle-tpm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "TPM 2.0 erasing — seal/erase keys via tpm2-tss (TPM-bound crypto erase)"
+
+[dependencies]
+thiserror.workspace = true
+log.workspace = true
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+uuid = { workspace = true }

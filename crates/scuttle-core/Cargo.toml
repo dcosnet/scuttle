@@ -1,0 +1,25 @@
+[package]
+name = "scuttle-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Layer 3 - Wipe engine + process lifecycle for scuttle"
+
+[dependencies]
+scuttle-devices = { workspace = true }
+scuttle-media = { workspace = true }
+scuttle-prng = { workspace = true }
+scuttle-hash = { workspace = true }
+scuttle-verify = { workspace = true }
+scuttle-methods = { workspace = true }
+scuttle-audit = { workspace = true }
+scuttle-firmware = { workspace = true }
+thiserror.workspace = true
+log.workspace = true
+anyhow.workspace = true
+uuid = { workspace = true }
+hex.workspace = true
+
+[dev-dependencies]
+scuttle-profiles = { workspace = true }
+scuttle-pdf = { workspace = true }

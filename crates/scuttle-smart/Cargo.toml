@@ -1,0 +1,16 @@
+[package]
+name = "scuttle-smart"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SMART data + drive health status reader (via smartctl --json)"
+
+[dependencies]
+scuttle-devices = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+uuid = { workspace = true }

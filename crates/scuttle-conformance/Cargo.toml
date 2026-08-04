@@ -1,0 +1,17 @@
+[package]
+name = "scuttle-conformance"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "v1.0 - NIST 800-88 conformance report + SBOM generation"
+
+[dependencies]
+scuttle-audit = { workspace = true }
+scuttle-prng = { workspace = true }
+scuttle-hash = { workspace = true }
+scuttle-profiles = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+thiserror.workspace = true
+log.workspace = true

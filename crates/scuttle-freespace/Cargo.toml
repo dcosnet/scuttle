@@ -1,0 +1,26 @@
+[package]
+name = "scuttle-freespace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Free-space-only wipe mode for scuttle (file-fill pattern, leaves user data untouched)"
+
+[dependencies]
+scuttle-audit   = { workspace = true }
+scuttle-prng    = { workspace = true }
+scuttle-hash    = { workspace = true }
+scuttle-verify  = { workspace = true }
+scuttle-methods = { workspace = true }
+scuttle-devices = { workspace = true }
+scuttle-media   = { workspace = true }
+thiserror.workspace = true
+log.workspace = true
+uuid = { workspace = true }
+chrono = { workspace = true }
+hex.workspace = true
+nix = { workspace = true }
+libc.workspace = true
+
+[dev-dependencies]
+scuttle-prng = { workspace = true }
+scuttle-hash = { workspace = true }

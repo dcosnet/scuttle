@@ -1,0 +1,12 @@
+[package]
+name = "scuttle-devices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Layer 1 - Device discovery engine for scuttle"
+
+[dependencies]
+libc.workspace = true
+nix.workspace = true
+thiserror.workspace = true
+log.workspace = true

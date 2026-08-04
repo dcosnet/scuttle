@@ -1,0 +1,23 @@
+[package]
+name = "scuttle-signing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Layer 7 - Audit record signing (Ed25519, OpenPGP stub, X.509 stub)"
+
+[dependencies]
+scuttle-audit = { workspace = true }
+ed25519-dalek = { workspace = true }
+rand = { workspace = true }
+sha2 = { workspace = true }
+serde = { workspace = true }
+thiserror.workspace = true
+log.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+uuid = { workspace = true }
+scuttle-prng = { workspace = true }
+scuttle-methods = { workspace = true }
+scuttle-devices = { workspace = true }
+scuttle-media = { workspace = true }

@@ -1,0 +1,20 @@
+[package]
+name = "scuttle-scheduler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Layer 10 - Job scheduler (sequential, parallel, priority, groups)"
+
+[dependencies]
+scuttle-core = { workspace = true }
+scuttle-devices = { workspace = true }
+scuttle-media = { workspace = true }
+scuttle-methods = { workspace = true }
+scuttle-hash = { workspace = true }
+scuttle-prng = { workspace = true }
+scuttle-audit = { workspace = true }
+thiserror.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+uuid = { workspace = true }

@@ -1,0 +1,7 @@
+[build]
+# Build dependencies in release mode even during `cargo build` for snappier wipe runs.
+# (Comment out if you want a fully debug build.)
+# opt-level = 3
+
+[profile.dev]
+opt-level = 1

@@ -1,0 +1,42 @@
+[package]
+name = "scuttle-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Layer 13 - CLI for scuttle (list / inspect / wipe / profiles)"
+
+[[bin]]
+name = "scuttle"
+path = "src/main.rs"
+
+[dependencies]
+scuttle-core       = { workspace = true }
+scuttle-devices    = { workspace = true }
+scuttle-media      = { workspace = true }
+scuttle-prng       = { workspace = true }
+scuttle-hash       = { workspace = true }
+scuttle-verify     = { workspace = true }
+scuttle-methods    = { workspace = true }
+scuttle-audit      = { workspace = true }
+scuttle-profiles   = { workspace = true }
+scuttle-pdf        = { workspace = true }
+scuttle-freespace  = { workspace = true }
+scuttle-policy     = { workspace = true }
+scuttle-benchmark  = { workspace = true }
+scuttle-firmware   = { workspace = true }
+scuttle-signing    = { workspace = true }
+scuttle-smart      = { workspace = true }
+scuttle-tpm        = { workspace = true }
+scuttle-scheduler  = { workspace = true }
+scuttle-tui        = { workspace = true }
+scuttle-batch      = { workspace = true }
+scuttle-jsonapi    = { workspace = true }
+scuttle-security   = { workspace = true }
+scuttle-conformance= { workspace = true }
+clap = { workspace = true }
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+hex.workspace = true

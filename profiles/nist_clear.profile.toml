@@ -1,0 +1,34 @@
+# NIST Clear profile — single-pass PRNG stream + final + spot 5% verify.
+
+[meta]
+name        = "NIST Clear"
+version     = 1
+description = "NIST SP 800-88 Clear: single-pass PRNG stream + final-pass whole-device hash + 5% random-spot verification. Satisfies the Clear class for non-classified media."
+nist_class  = "clear"
+audience    = "NIST 800-88 Clear compliance"
+
+[defaults]
+prng_pool    = ["ChaCha20 (CSPRNG)"]
+hash         = "SHA-256"
+verify       = "final"
+certificate  = "json"
+report       = ["summary", "compliance"]
+
+[policy_map]
+hdd_cmr   = "hdd_overwrite"
+hdd_smr   = "hdd_overwrite"
+ssd_sata  = "ssd_overwrite"
+ssd_sas   = "ssd_overwrite"
+ssd_usb   = "ssd_overwrite"
+ssd_nvme  = "nvme_overwrite"
+pmem      = "pmem_overwrite"
+mmc       = "embedded_overwrite"
+sd        = "embedded_overwrite"
+ufs       = "embedded_overwrite"
+virtual   = "virtual_overwrite"
+
+[constraints]
+require_secure_erase_capable = false
+abort_on_verify_failure      = true
+require_signed_certificate   = false
+minimum_passes               = 1

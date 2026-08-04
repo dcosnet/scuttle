@@ -1,0 +1,17 @@
+[package]
+name = "scuttle-verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Layer 6 - Verification engine for scuttle"
+
+[dependencies]
+scuttle-hash = { workspace = true }
+scuttle-prng = { workspace = true }
+scuttle-devices = { workspace = true }
+thiserror.workspace = true
+log.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+uuid = { workspace = true }

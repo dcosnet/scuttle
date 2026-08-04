@@ -1,0 +1,17 @@
+[package]
+name = "scuttle-firmware"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Layer 9 - Firmware erase integration (ATA SE, NVMe Sanitize, SCSI, TRIM, HPA/DCO)"
+
+[dependencies]
+scuttle-devices = { workspace = true }
+scuttle-media = { workspace = true }
+thiserror.workspace = true
+log.workspace = true
+libc.workspace = true
+nix = { workspace = true }
+
+[dev-dependencies]
+uuid = { workspace = true }

@@ -1,0 +1,20 @@
+[package]
+name = "scuttle-pdf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Layer 7 - Legacy PDF certificate exporter for Scuttle"
+
+[dependencies]
+scuttle-audit   = { workspace = true }
+scuttle-devices = { workspace = true }
+scuttle-methods = { workspace = true }
+scuttle-verify  = { workspace = true }
+chrono = { workspace = true }
+thiserror.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+scuttle-prng = { workspace = true }
+scuttle-media = { workspace = true }
+uuid = { workspace = true }

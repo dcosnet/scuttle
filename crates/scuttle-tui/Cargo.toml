@@ -1,0 +1,28 @@
+[package]
+name = "scuttle-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Layer 13 - Classic terminal-style TUI for Scuttle"
+authors.workspace = true
+homepage.workspace = true
+
+[dependencies]
+scuttle-devices    = { workspace = true }
+scuttle-prng       = { workspace = true }
+scuttle-hash       = { workspace = true }
+scuttle-profiles   = { workspace = true }
+scuttle-smart      = { workspace = true }
+scuttle-methods    = { workspace = true }
+scuttle-media      = { workspace = true }
+scuttle-verify     = { workspace = true }
+scuttle-audit      = { workspace = true }
+scuttle-policy     = { workspace = true }
+scuttle-core       = { workspace = true }
+scuttle-freespace  = { workspace = true }
+scuttle-pdf        = { workspace = true }
+ratatui = { workspace = true }
+crossterm = { workspace = true }
+thiserror.workspace = true
+log.workspace = true
+anyhow.workspace = true

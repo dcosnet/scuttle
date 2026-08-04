@@ -1,0 +1,17 @@
+[package]
+name = "scuttle-profiles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Legacy and Modern profile catalog for scuttle (v0.2: legacy profiles only)"
+
+[dependencies]
+scuttle-methods = { workspace = true }
+scuttle-prng    = { workspace = true }
+toml = { workspace = true }
+serde = { workspace = true }
+thiserror.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+scuttle-prng = { workspace = true }

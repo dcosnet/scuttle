@@ -1,0 +1,10 @@
+[package]
+name = "scuttle-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Layer 2 - Media intelligence for scuttle"
+
+[dependencies]
+scuttle-devices = { workspace = true }
+thiserror.workspace = true

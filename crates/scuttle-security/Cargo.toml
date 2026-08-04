@@ -1,0 +1,19 @@
+[package]
+name = "scuttle-security"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Layer 15 - Security hardening (secure memory, constant-time, KAT self-tests, RNG health, FIPS mode)"
+
+[dependencies]
+scuttle-prng = { workspace = true }
+scuttle-hash = { workspace = true }
+zeroize = { workspace = true }
+subtle = { workspace = true }
+sha2 = { workspace = true }
+thiserror.workspace = true
+log.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+uuid = { workspace = true }

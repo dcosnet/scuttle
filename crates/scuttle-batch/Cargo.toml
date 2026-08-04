@@ -1,0 +1,23 @@
+[package]
+name = "scuttle-batch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Batch mode spec parser (YAML/JSON) for multi-device wipes"
+
+[dependencies]
+scuttle-scheduler = { workspace = true }
+scuttle-devices = { workspace = true }
+scuttle-media = { workspace = true }
+scuttle-methods = { workspace = true }
+scuttle-core = { workspace = true }
+scuttle-prng = { workspace = true }
+scuttle-verify = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+thiserror.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+uuid = { workspace = true }

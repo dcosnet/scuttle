@@ -1,0 +1,23 @@
+[package]
+name = "scuttle-audit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Layer 7 - Cryptographic audit engine for scuttle (JSON, XML, CSV, HTML, YAML, Merkle, signing)"
+
+[dependencies]
+scuttle-devices = { workspace = true }
+scuttle-media = { workspace = true }
+scuttle-verify = { workspace = true }
+scuttle-methods = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+thiserror.workspace = true
+hex.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+scuttle-prng = { workspace = true }

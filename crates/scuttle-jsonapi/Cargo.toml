@@ -1,0 +1,19 @@
+[package]
+name = "scuttle-jsonapi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Layer 13 - JSON API over Unix-domain socket for programmatic control"
+
+[dependencies]
+scuttle-devices = { workspace = true }
+scuttle-prng = { workspace = true }
+scuttle-hash = { workspace = true }
+scuttle-smart = { workspace = true }
+scuttle-profiles = { workspace = true }
+scuttle-security = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror.workspace = true
+log.workspace = true
+libc.workspace = true

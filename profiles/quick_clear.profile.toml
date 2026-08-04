@@ -1,0 +1,35 @@
+# Quick Clear profile — minimum-work Clear for non-sensitive media.
+# Modern profile schema per MANIFEST §4.4 (v0.4).
+
+[meta]
+name        = "Quick Clear"
+version     = 1
+description = "Minimum-work NIST Clear: single-pass overwrite with the fastest available CSPRNG. Suitable for ITAD high-throughput lines processing non-sensitive media for trusted recommissioning."
+nist_class  = "clear"
+audience    = "ITAD high-throughput, trusted recommissioning"
+
+[defaults]
+prng_pool    = ["BLAKE3-XOF (CSPRNG)"]
+hash         = "BLAKE3-256"
+verify       = "final"
+certificate  = "json"
+report       = ["summary"]
+
+[policy_map]
+hdd_cmr   = "hdd_overwrite"
+hdd_smr   = "hdd_overwrite"
+ssd_sata  = "ssd_overwrite"
+ssd_sas   = "ssd_overwrite"
+ssd_usb   = "ssd_overwrite"
+ssd_nvme  = "nvme_overwrite"
+pmem      = "pmem_overwrite"
+mmc       = "embedded_overwrite"
+sd        = "embedded_overwrite"
+ufs       = "embedded_overwrite"
+virtual   = "virtual_overwrite"
+
+[constraints]
+require_secure_erase_capable = false
+abort_on_verify_failure      = true
+require_signed_certificate   = false
+minimum_passes               = 1
