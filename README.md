@@ -2,6 +2,12 @@
 
 **A data sanitization framework for block devices and filesystems — written in Rust.**
 
+
+
+![scuttle-ss](./scuttle-ss.png)
+
+
+
 Scuttle is a from-scratch Rust implementation of the data sanitization
 principles pioneered by DBAN and nwipe, which inspired this project. It provides block-device wiping,
 free-space-only wiping, firmware-level secure erase, SMART health monitoring,
