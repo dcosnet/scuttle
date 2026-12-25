@@ -7,6 +7,8 @@
 //!   * SCSI Sanitize + SCSI Format Unit — via `sg3_utils` (sg_format, sg_log).
 //!   * TRIM (BLKDISCARD / FITRIM) — direct ioctl.
 //!   * HPA/DCO detect + disable — via `hdparm`.
+//!   * PMEM (NVDIMM) crypto erase — via `ndctl sanitize-dimm --crypto-erase`.
+//!   * eMMC Sanitize — via mmc-utils (`mmc sanitize`).
 //!
 //! Design: we shell out to existing CLI tools (`hdparm`, `nvme`, `sg_format`)
 //! rather than reimplementing ATA/NVMe/SCSI passthrough in Rust. This matches
@@ -14,9 +16,9 @@
 //! facilities". The tools are detected at runtime; if absent, the function
 //! returns `FirmwareError::ToolNotFound`.
 //!
-//! v0.6 scope: all 7 firmware commands are implemented as functions that
-//! shell out + parse the result. NVMe Sanitize status polling is included.
-//! HPA/DCO detection uses hdparm's `--dco-identify` and `-N` outputs.
+//! Each command shells out and parses the result. NVMe Sanitize status
+//! polling is included. HPA/DCO detection uses hdparm's `--dco-identify`
+//! and `-N` outputs.
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -98,17 +100,51 @@ fn require_tool(tool: &str) -> Result<std::path::PathBuf, FirmwareError> {
 // ATA Secure Erase (via hdparm)
 // ===========================================================================
 
-/// Detect whether the device supports ATA Secure Erase.
-///
-/// Runs `hdparm -I <device>` and greps for "supported" + "erase" in the
-/// security section. Returns (supports_se, supports_enhanced).
-pub fn ata_detect_secure_erase(device: &Path) -> Result<(bool, bool), FirmwareError> {
+/// ATA security state, from the "Security:" section of `hdparm -I`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AtaSecurity {
+    pub supported: bool,
+    pub enhanced: bool,
+    pub enabled: bool,
+    pub locked: bool,
+    /// A frozen drive rejects SECURITY ERASE until it is power-cycled or
+    /// the machine is suspended and resumed.
+    pub frozen: bool,
+}
+
+/// Parse the "Security:" section of `hdparm -I` output.
+pub fn parse_ata_security(info: &str) -> AtaSecurity {
+    let mut sec = AtaSecurity::default();
+    let mut in_section = false;
+    for line in info.lines() {
+        if line.starts_with("Security:") {
+            in_section = true;
+            continue;
+        }
+        if in_section && !line.starts_with('\t') && !line.starts_with(' ') && !line.trim().is_empty() {
+            break; // next top-level section
+        }
+        if !in_section {
+            continue;
+        }
+        let negated = line.trim_start().starts_with("not");
+        let word = line.trim().trim_start_matches("not").trim();
+        match word {
+            "supported" => sec.supported = !negated,
+            "enabled" => sec.enabled = !negated,
+            "locked" => sec.locked = !negated,
+            "frozen" => sec.frozen = !negated,
+            w if w.starts_with("supported: enhanced erase") => sec.enhanced = !negated,
+            _ => {}
+        }
+    }
+    sec
+}
+
+/// Read the ATA security state with `hdparm -I`.
+pub fn ata_security(device: &Path) -> Result<AtaSecurity, FirmwareError> {
     let hdparm = require_tool("hdparm")?;
-    let output = Command::new(hdparm)
-        .arg("-I")
-        .arg(device)
-        .output()
-        .map_err(FirmwareError::Io)?;
+    let output = Command::new(hdparm).arg("-I").arg(device).output()?;
     if !output.status.success() {
         return Err(FirmwareError::ToolFailed {
             tool: "hdparm".into(),
@@ -116,19 +152,115 @@ pub fn ata_detect_secure_erase(device: &Path) -> Result<(bool, bool), FirmwareEr
             stderr: String::from_utf8_lossy(&output.stderr).to_string(),
         });
     }
-    let info = String::from_utf8_lossy(&output.stdout);
-    let supports_se = info.contains("supported:") &&
-        (info.contains("\tsecurity:\t\t\tsupported") ||
-         info.lines().any(|l| l.contains("Security:") && l.contains("supported")));
-    let supports_enhanced = info.contains("enhanced security erase");
-    // Fallback: also look for the literal "Security Erase Unit" line.
-    let supports_se = supports_se || info.contains("Security Erase Unit");
-    let supports_enhanced = supports_enhanced || info.contains("Enhanced Security Erase Unit");
-    Ok((supports_se, supports_enhanced))
+    Ok(parse_ata_security(&String::from_utf8_lossy(&output.stdout)))
 }
 
-/// Set the ATA Security Erase password (required before issuing the erase
-/// command). Uses a dummy password "scuttle".
+/// Detect whether the device supports ATA Secure Erase.
+/// Returns (supports_se, supports_enhanced).
+pub fn ata_detect_secure_erase(device: &Path) -> Result<(bool, bool), FirmwareError> {
+    let sec = ata_security(device)?;
+    Ok((sec.supported, sec.supported && sec.enhanced))
+}
+
+/// NVMe controller capabilities from `nvme id-ctrl -o json`:
+/// (sanitize supported, format supported, sanicap bits).
+pub fn nvme_capabilities(device: &Path) -> Result<(bool, bool, u64), FirmwareError> {
+    let nvme = require_tool("nvme")?;
+    let output = Command::new(nvme).args(["id-ctrl", "-o", "json"]).arg(device).output()?;
+    if !output.status.success() {
+        return Err(FirmwareError::ToolFailed {
+            tool: "nvme".into(),
+            code: output.status.code().unwrap_or(-1),
+            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        });
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let sanicap = json_u64(&text, "sanicap").unwrap_or(0);
+    let oacs = json_u64(&text, "oacs").unwrap_or(0);
+    // SANICAP bits 0..2: crypto erase, block erase, overwrite.
+    // OACS bit 1: Format NVM supported.
+    Ok((sanicap & 0x7 != 0, oacs & 0x2 != 0, sanicap))
+}
+
+/// The unsigned integer value of `"key" : N` in flat JSON text.
+fn json_u64(text: &str, key: &str) -> Option<u64> {
+    let pat = format!("\"{key}\"");
+    let rest = &text[text.find(&pat)? + pat.len()..];
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+/// Whether the SCSI device implements SANITIZE (opcode 0x48), via
+/// `sg_opcodes`.
+pub fn scsi_supports_sanitize(device: &Path) -> Result<bool, FirmwareError> {
+    let tool = require_tool("sg_opcodes")?;
+    let output = Command::new(tool).args(["--opcode=0x48"]).arg(device).output()?;
+    Ok(output.status.success()
+        && !String::from_utf8_lossy(&output.stdout).to_ascii_lowercase().contains("not supported"))
+}
+
+/// Fill the capability fields of a device descriptor (secure erase /
+/// sanitize / format support, HPA/DCO, SMART health and wear) by asking the
+/// drive. Needs root. Returns notes on what could not be probed; the
+/// corresponding fields keep their "unknown / unsupported" defaults.
+pub fn probe_capabilities(dev: &mut scuttle_devices::NwipeDevice) -> Vec<String> {
+    use scuttle_devices::Bus;
+    let path = std::path::PathBuf::from(&dev.path);
+    let mut notes = Vec::new();
+    match dev.bus {
+        Bus::Sata | Bus::Sas | Bus::Usb => {
+            if dev.bus == Bus::Sas || dev.bus == Bus::Usb {
+                match scsi_supports_sanitize(&path) {
+                    Ok(v) => dev.supports_scsi_sanitize = v,
+                    Err(e) => notes.push(format!("SCSI sanitize probe: {e}")),
+                }
+            }
+            match ata_security(&path) {
+                Ok(sec) => {
+                    if sec.frozen && sec.supported {
+                        notes.push("ATA security is frozen: suspend and resume the machine (or hot-plug the drive) before a secure erase".into());
+                    }
+                    dev.supports_ata_se = sec.supported && !sec.frozen && !sec.locked;
+                    dev.supports_ata_se_enhanced = dev.supports_ata_se && sec.enhanced;
+                }
+                Err(e) if dev.bus == Bus::Sata => notes.push(format!("ATA security probe: {e}")),
+                Err(_) => {}
+            }
+            if dev.bus == Bus::Sata {
+                match detect_hpa_dco(&path) {
+                    Ok(h) => {
+                        dev.hpa_present = h.hpa_present;
+                        dev.dco_present = h.dco_present;
+                    }
+                    Err(e) => notes.push(format!("HPA/DCO probe: {e}")),
+                }
+            }
+        }
+        Bus::Nvme => match nvme_capabilities(&path) {
+            Ok((san, fmt, _)) => {
+                dev.supports_nvme_sanitize = san;
+                dev.supports_nvme_format = fmt;
+            }
+            Err(e) => notes.push(format!("NVMe capability probe: {e}")),
+        },
+        _ => {}
+    }
+    if matches!(dev.bus, Bus::Sata | Bus::Sas | Bus::Nvme | Bus::Usb) {
+        match scuttle_smart::SmartData::read(&path) {
+            Ok(sd) => {
+                dev.smart_health_ok = Some(sd.health_ok());
+                dev.wear_level_pct = sd.wear_level_pct().map(|w| w.clamp(0, 100));
+            }
+            Err(e) => notes.push(format!("SMART: {e}")),
+        }
+    }
+    notes
+}
+
+/// Set the ATA user password, which the drive requires before it accepts
+/// SECURITY ERASE UNIT. The password "scuttle" is only a temporary token:
+/// a successful erase clears it, leaving security disabled again.
 fn ata_set_security_password(device: &Path) -> Result<(), FirmwareError> {
     let hdparm = require_tool("hdparm")?;
     let output = Command::new(hdparm)
@@ -622,16 +754,144 @@ pub fn run_firmware_erase(
             } else { Ok(r) }
         }
         PurgeMethod::ScsiSanitize => scsi_sanitize(device),
-        PurgeMethod::PmemCryptoErase => Err(FirmwareError::Unsupported {
-            feature: "pmem crypto erase".into(),
-            detail: "PMEM crypto erase requires ndctl; scheduled for a future release".into(),
-        }),
+        PurgeMethod::PmemCryptoErase => pmem_crypto_erase(device),
+        PurgeMethod::MmcSanitize => mmc_sanitize(device),
     }
+}
+
+/// eMMC SANITIZE via mmc-utils (`mmc sanitize <dev>`). The card must
+/// support it (EXT_CSD SEC_FEATURE_SUPPORT bit 6); otherwise mmc reports an
+/// error and the result is a failure.
+pub fn mmc_sanitize(device: &Path) -> Result<FirmwareResult, FirmwareError> {
+    let mmc = require_tool("mmc")?;
+    let start = Instant::now();
+    let out = Command::new(mmc).arg("sanitize").arg(device).output()?;
+    let dur = start.elapsed().as_secs_f64();
+    Ok(if out.status.success() {
+        FirmwareResult::ok("mmc_sanitize", "mmc", &out, dur)
+    } else {
+        FirmwareResult::fail("mmc_sanitize", "mmc", &out, dur)
+    })
+}
+
+// ===========================================================================
+// PMEM (NVDIMM) crypto erase
+// ===========================================================================
+
+/// The namespace (e.g. "namespace0.0") and DIMMs (e.g. ["nmem0", "nmem1"])
+/// behind a `/dev/pmemN` block device, read from sysfs.
+pub fn pmem_topology(device: &Path) -> Result<(String, Vec<String>), FirmwareError> {
+    let name = device.file_name().map(|s| s.to_string_lossy().to_string())
+        .ok_or_else(|| FirmwareError::Unsupported {
+            feature: "pmem crypto erase".into(), detail: format!("bad device path {}", device.display()),
+        })?;
+    // /sys/block/pmemN/device -> .../regionX/namespaceX.Y
+    let ns_path = std::fs::canonicalize(format!("/sys/block/{name}/device")).map_err(|e| FirmwareError::Unsupported {
+        feature: "pmem crypto erase".into(), detail: format!("{name} is not an NVDIMM namespace: {e}"),
+    })?;
+    let namespace = ns_path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let region = ns_path.parent().ok_or_else(|| FirmwareError::Unsupported {
+        feature: "pmem crypto erase".into(), detail: "namespace has no parent region".into(),
+    })?;
+    if !namespace.starts_with("namespace") {
+        return Err(FirmwareError::Unsupported {
+            feature: "pmem crypto erase".into(),
+            detail: format!("{name} is backed by {namespace}, not an NVDIMM namespace"),
+        });
+    }
+    // regionX/mappingK holds "nmemA,offset,length,position".
+    let mut dimms = Vec::new();
+    for e in std::fs::read_dir(region)?.flatten() {
+        if !e.file_name().to_string_lossy().starts_with("mapping") {
+            continue;
+        }
+        if let Ok(m) = std::fs::read_to_string(e.path()) {
+            if let Some(dimm) = m.trim().split(',').next().filter(|d| d.starts_with("nmem")) {
+                if !dimms.iter().any(|x: &String| x == dimm) {
+                    dimms.push(dimm.to_string());
+                }
+            }
+        }
+    }
+    if dimms.is_empty() {
+        return Err(FirmwareError::Unsupported {
+            feature: "pmem crypto erase".into(),
+            detail: format!("no DIMMs listed for {}", region.display()),
+        });
+    }
+    dimms.sort();
+    Ok((namespace, dimms))
+}
+
+/// Crypto-erase every DIMM behind a PMEM namespace with `ndctl`: disable the
+/// namespace, `sanitize-dimm --crypto-erase` each DIMM (which needs the DIMM
+/// passphrase, normally loaded by ndctl from /etc/ndctl/keys), then enable
+/// the namespace again.
+pub fn pmem_crypto_erase(device: &Path) -> Result<FirmwareResult, FirmwareError> {
+    let ndctl = require_tool("ndctl")?;
+    let (namespace, dimms) = pmem_topology(device)?;
+    let start = Instant::now();
+    let run = |args: &[&str]| Command::new(&ndctl).args(args).output();
+
+    let out = run(&["disable-namespace", &namespace])?;
+    if !out.status.success() {
+        return Ok(FirmwareResult::fail("pmem_crypto_erase", "ndctl", &out, start.elapsed().as_secs_f64()));
+    }
+    let mut notes = vec![format!("namespace {namespace} disabled")];
+    let mut failed: Option<Output> = None;
+    for d in &dimms {
+        let out = run(&["sanitize-dimm", "--crypto-erase", d])?;
+        if out.status.success() {
+            notes.push(format!("{d}: crypto erase done"));
+        } else {
+            notes.push(format!("{d}: crypto erase FAILED"));
+            failed = Some(out);
+            break;
+        }
+    }
+    // Re-enable the namespace whatever happened, so the device comes back.
+    let en = run(&["enable-namespace", &namespace])?;
+    notes.push(if en.status.success() {
+        format!("namespace {namespace} enabled")
+    } else {
+        format!("namespace {namespace} could NOT be re-enabled: {}", String::from_utf8_lossy(&en.stderr).trim())
+    });
+    let dur = start.elapsed().as_secs_f64();
+    let mut r = match &failed {
+        Some(o) => FirmwareResult::fail("pmem_crypto_erase", "ndctl", o, dur),
+        None => FirmwareResult::ok("pmem_crypto_erase", "ndctl", &en, dur),
+    };
+    r.notes = notes;
+    Ok(r)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_ata_security_reads_flags() {
+        let info = "Model\nSecurity: \n\tMaster password revision code = 65534\n\t\tsupported\n\tnot\tenabled\n\tnot\tlocked\n\t\tfrozen\n\tnot\texpired: security count\n\t\tsupported: enhanced erase\n\t2min for SECURITY ERASE UNIT.\nLogical Unit WWN Device Identifier: 5000\n";
+        let s = parse_ata_security(info);
+        assert!(s.supported && s.enhanced && s.frozen);
+        assert!(!s.enabled && !s.locked);
+        let s = parse_ata_security("Security: \n\t\tsupported\n\tnot\tfrozen\n");
+        assert!(s.supported && !s.frozen && !s.enhanced);
+    }
+
+    #[test]
+    fn json_u64_finds_values() {
+        let t = r#"{ "vid" : 5197, "oacs" : 95, "sanicap" : 3 }"#;
+        assert_eq!(json_u64(t, "oacs"), Some(95));
+        assert_eq!(json_u64(t, "sanicap"), Some(3));
+        assert_eq!(json_u64(t, "missing"), None);
+    }
+
+    #[test]
+    fn pmem_topology_rejects_non_pmem_device() {
+        let r = pmem_topology(Path::new("/dev/scuttle-no-such-pmem"));
+        assert!(matches!(r, Err(FirmwareError::Unsupported { .. })));
+    }
 
     #[test]
     fn which_finds_known_binaries() {

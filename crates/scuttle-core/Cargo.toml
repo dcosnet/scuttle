@@ -3,6 +3,8 @@ name = "scuttle-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 description = "Layer 3 - Wipe engine + process lifecycle for scuttle"
 
 [dependencies]
@@ -16,9 +18,9 @@ scuttle-audit = { workspace = true }
 scuttle-firmware = { workspace = true }
 thiserror.workspace = true
 log.workspace = true
-anyhow.workspace = true
 uuid = { workspace = true }
 hex.workspace = true
+libc.workspace = true
 
 [dev-dependencies]
 scuttle-profiles = { workspace = true }

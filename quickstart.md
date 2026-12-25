@@ -4,19 +4,20 @@
 
 ```bash
 cargo build --workspace --release
-sudo cp target/release/scuttle /usr/local/bin/
-sudo ln -s /usr/local/bin/scuttle /usr/local/bin/nwipe  # optional nwipe compat
+sudo install -m 0755 target/release/scuttle /usr/bin/scuttle
+sudo ln -s scuttle /usr/bin/nwipe  # optional nwipe compat
 ```
 
 ### Runtime dependencies
 
-Install these tools for firmware erase and SMART support:
+Install these tools for firmware erase and SMART support (package names
+vary by distribution):
 
-```bash
-sudo apt install hdparm nvme-cli smartmontools sg3-utils
-# Optional: tpm2-tools for TPM erase
-sudo apt install tpm2-tools
-```
+- `hdparm`, `nvme-cli`, `sg3_utils`, `smartmontools`: firmware erase,
+  capability probe, SMART.
+- `ndctl` (PMEM) and `mmc-utils` (eMMC): optional firmware erase.
+- `gnupg` and `openssl`: optional OpenPGP and X.509 certificate signing.
+- `tpm2-tools`: optional TPM key seal/erase.
 
 Scuttle detects each tool at runtime. Missing tools produce a clear error
 message; the wipe continues with overwrite-only methods when firmware erase
@@ -90,6 +91,59 @@ Available methods: `zero`, `one`, `random`, `dod`, `dodshort`, `gutmann`,
 Legacy aliases: `dod522022m` → `dod`, `dod3pass` → `dodshort`, `quick` →
 `zero`, `prng`/`stream` → `random`, `bruce7` → `schneier`.
 
+Multi-pass methods end with a zero blank pass, as in nwipe; `--noblank`
+skips it.
+
+### Verification
+
+`--verify` takes `none`, `final` (default: the last pass, plus a device
+hash), `every` (each pass), `spot` (5% of blocks of the last pass) or
+`statistical` (the whole last pass, plus entropy and chi-square checks on
+random data). A mismatch makes the result `failure` and the exit status 1.
+
+### I/O options
+
+```bash
+--reverse            # last block to first
+--scatter            # seeded random block order
+--directio           # O_DIRECT (the target must be 4096-byte aligned)
+--sync 64            # fdatasync every 64 blocks (0 = once per pass)
+--io-block 1048576   # I/O block size in bytes
+--no-retry-on-io-errors
+--no-abort-on-block-errors   # skip unreadable blocks; ranges go in the certificate
+--prng auto          # benchmark and use the fastest CSPRNG
+```
+
+### Stopping a wipe
+
+Press Ctrl-C (or send SIGTERM/SIGHUP). Scuttle finishes the current block,
+writes the certificate with result `aborted` and the bytes written so far,
+and exits with status 130. A second Ctrl-C exits immediately without a
+certificate. `--nosignals` leaves the default signal behaviour in place.
+
+### Signing certificates
+
+```bash
+# Make an Ed25519 key once: /root/scuttle.key (seed) + /root/scuttle.key.pub
+sudo scuttle keygen /root/scuttle.key
+
+# Sign at wipe time
+sudo scuttle wipe /dev/sda --method zero --certificate json \
+    --sign-ed25519-key /root/scuttle.key --i-know-this-destroys-data
+
+# Or afterwards, with a gpg key or an X.509 certificate + key
+scuttle sign sda.zero-wipe.json --gpg-key 0xKEYID
+scuttle sign sda.zero-wipe.json --x509-cert cert.pem --x509-key key.pem
+
+# Check a signature
+scuttle verify-sig sda.zero-wipe.json --ed25519-pub scuttle.key.pub
+scuttle verify-sig sda.zero-wipe.json --ca ca.pem      # X.509
+scuttle verify-sig sda.zero-wipe.json                  # OpenPGP (gpg keyring)
+```
+
+The signature goes to `<file>.sig.json`. Profiles with
+`require_signed_certificate` refuse to run without a signing key.
+
 ### With a profile
 
 ```bash
@@ -115,7 +169,7 @@ Available profiles: `legacy_zero`, `legacy_one`, `legacy_random`,
 ### Certificate formats
 
 ```bash
---certificate json    # canonical JSON (default)
+--certificate json    # sorted-key JSON (default)
 --certificate pdf     # A4 single-page PDF
 --certificate xml     # well-formed XML
 --certificate csv     # single-row CSV
@@ -136,8 +190,8 @@ sudo scuttle wipe /mnt/data --freespace-only --method zero \
 
 This mode detects the filesystem type via `/proc/mounts`, probes free
 space via `statvfs(2)`, creates temp files filled with the wipe pattern,
-then deletes them. The audit certificate records the filesystem type and
-free space before/after.
+reads them back when verification is on, then deletes them. The audit
+certificate records the filesystem type and free space before/after.
 
 ## Batch mode
 
@@ -182,8 +236,15 @@ scuttle tpm list
 # Read PCR values
 scuttle tpm pcrread --bank sha256
 
-# Erase a TPM-sealed key (crypto-erase)
-scuttle tpm erase --handle 0x81000001
+# Seal a new random 64-byte volume key, bound to PCRs 0 and 7
+sudo scuttle tpm seal --pcrs 0,7
+
+# Use it as a LUKS key
+sudo scuttle tpm unseal --handle 0x81010001 --pcrs 0,7 | \
+    sudo cryptsetup luksFormat --key-file=- /dev/sdX
+
+# Erase the key (crypto erase: the volume can no longer be opened with it)
+sudo scuttle tpm erase --handle 0x81010001 --i-know-this-destroys-data
 ```
 
 ## Benchmark
@@ -193,7 +254,7 @@ scuttle benchmark --bytes 1048576 --block 65536
 ```
 
 Prints a sorted leaderboard of all 12 PRNGs and 4 hashes by throughput
-(MB/s).
+(MB/s). `--history bench.jsonl` appends the results to a JSONL file.
 
 ## Self-tests
 
@@ -216,6 +277,10 @@ echo '{"cmd":"providers"}' | nc -U /tmp/scuttle.sock
 echo '{"cmd":"profiles"}' | nc -U /tmp/scuttle.sock
 echo '{"cmd":"selftest"}' | nc -U /tmp/scuttle.sock
 echo '{"cmd":"version"}' | nc -U /tmp/scuttle.sock
+# Start a wipe (confirm must repeat the device path for a block device)
+echo '{"cmd":"wipe","device":"/dev/sdb","method":"zero","confirm":"/dev/sdb"}' | nc -U /tmp/scuttle.sock
+echo '{"cmd":"status"}' | nc -U /tmp/scuttle.sock
+echo '{"cmd":"cancel"}' | nc -U /tmp/scuttle.sock
 echo '{"cmd":"quit"}' | nc -U /tmp/scuttle.sock
 ```
 
@@ -231,7 +296,8 @@ Interactive terminal UI with:
 - Command palette — press `:` then type `refresh`, `providers`, `profiles`,
   `quit`.
 - Mouse support — click to cycle device selection.
-- Press `q` to quit.
+- Press `q` to quit. Ctrl-C cancels a running wipe (the certificate
+  records it as aborted); with no wipe running it quits.
 
 ## SBOM and conformance
 
@@ -247,9 +313,9 @@ scuttle conformance
 
 ```bash
 # Create the symlink
-sudo ln -s /usr/local/bin/scuttle /usr/local/bin/nwipe
+sudo ln -s scuttle /usr/bin/nwipe
 
-# Use legacy flags — scuttle accepts them with deprecation warnings
+# Use legacy flags — scuttle accepts them with their nwipe meaning
 sudo nwipe --method dod522022m --prng chacha20 --autonuke /dev/sda \
     --i-know-this-destroys-data
 

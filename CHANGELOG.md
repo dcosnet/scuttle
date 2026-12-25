@@ -1,5 +1,77 @@
 # scuttle — Changelog
 
+## v1.1.0 — Interrupt handling, working legacy flags, finished signing/TPM/FIPS (2026-12-25)
+
+This release replaces code that only looked finished: flags that were
+parsed and ignored, stubs that returned "not implemented", verify levels
+that did nothing, and tests that could not fail.
+
+### Fixed
+
+- **Ctrl-C / SIGTERM / SIGHUP** now stop a wipe at the next block. The
+  certificate is written with result `aborted` and the bytes written so
+  far, and scuttle exits with 130. A second Ctrl-C exits at once. Applies
+  to block wipes, free-space wipes, batch runs and the TUI (Ctrl-C cancels a
+  running wipe, otherwise quits). `--nosignals` keeps the default action.
+- **Verification levels are real**: `every` verifies each pass, `final`
+  the last pass plus a whole-device hash, `spot` 5% of blocks, and
+  `statistical` adds entropy and chi-square checks. A mismatch makes the
+  result `failure` (exit status 1); before, every wipe reported success.
+- **Chi-square p-value** was computed with the wrong normal tail, so random
+  data failed statistical verify about one run in five. It now matches
+  published chi-square percentiles; the acceptance threshold is 0.001.
+- **Free-space mode** no longer fills the disk in tests, counts ENOSPC and
+  EDQUOT as "full", really reads its files back to verify (the old verify
+  always passed), removes its temp files on error or cancel, and reports
+  real created/deleted counts.
+- **Final blank pass**: multi-pass methods end with a zero pass as in
+  nwipe, unless `--noblank`.
+- **Gutmann**: the 27 patterned passes are applied in a random order, as
+  the method specifies, instead of book order.
+- **SMART**: a failing `smartctl` exit status is an error, not empty data.
+- **Profile constraints** (`minimum_passes`, `abort_on_verify_failure`,
+  `require_secure_erase_capable`, `require_signed_certificate`) are
+  enforced by the CLI and TUI.
+- **TPM**: sealing used to create an empty sealed object (nothing was
+  written to the tool's stdin) with a PCR string where a policy file
+  belongs, at a hard-coded handle. `tpm erase` with no handle evicted the
+  first persistent object in the TPM, whatever it was.
+- **FIPS mode** was a flag nothing read, and listed ChaCha20 and BLAKE3 as
+  FIPS-eligible.
+- `rust-version` said 1.75; the dependencies need 1.88.
+- Tests clean up their temp files; tautological tests replaced.
+
+### Added
+
+- Legacy flags with their nwipe meaning: `--sync`, `--directio`,
+  `--reverse`, `--scatter` (new), `--no-retry-on-io-errors`,
+  `--no-abort-on-block-errors`, `--prng-benchmark`, `--prng=auto`,
+  `--pdftag`, `--pdfduplex`, `--autopoweroff`, `--exclude`, `--nousb`,
+  `--force` (mounted/swap/holder check), `-l/--logfile`.
+- Per-block I/O engine (`scuttle-verify::pass`): forward/reverse/scatter
+  order, O_DIRECT with aligned buffers, retries, bad-block skipping with
+  merged failed LBA ranges, progress callbacks, cancellation.
+- Host-managed zoned devices (SMR/ZNS): zones are reset before each pass.
+- Capability probe before a wipe: ATA security state (frozen/locked), NVMe
+  SANICAP/OACS, SCSI SANITIZE support, SMART health and wear.
+- Firmware erase for PMEM (ndctl crypto erase) and eMMC (mmc sanitize).
+- Signing: OpenPGP (gpg detached signature) and X.509 CMS (openssl)
+  backends, replacing the stubs; `scuttle keygen`, `scuttle sign`,
+  `scuttle verify-sig`; `--sign-*` options on `wipe`.
+- TPM: `scuttle tpm seal` (random 64-byte key, optional PCR policy),
+  `tpm unseal` (for `cryptsetup --key-file=-`); `tpm erase` needs an
+  explicit `--handle` and `--i-know-this-destroys-data`.
+- FIPS build (`--features scuttle-cli/fips`): only AES-256-CTR,
+  SHAKE128/256, SHA-256 and SHA-512 are registered; AES-256-CTR is the
+  default PRNG.
+- JSON API: `wipe`, `status` and `cancel` commands; one thread per client;
+  the socket is created with mode 0600 and a non-socket file at the path
+  is never replaced.
+- `scuttle benchmark --history FILE` appends results as JSONL.
+- PDF certificate host tag and duplex blank page.
+- Batch: `--force`, the spec's `prng`, `certificate` and `out_dir`
+  fields, and spot/statistical verify.
+
 ## v0.4.0 — Verification + Audit Exporters + Signing + Firmware Erase (2026-08-04)
 
 Fourth tagged release. Combines the v0.5 (Verification and Audit) and v0.6 (Firmware Erase) milestones from `docs/MANIFEST.md` §15.
@@ -91,7 +163,7 @@ Fourth tagged release. Combines the v0.5 (Verification and Audit) and v0.6 (Firm
 - Firmware erase requires `hdparm`, `nvme-cli`, and `sg3_utils` to be installed. If absent, the function returns `ToolNotFound` and the wipe continues with overwrite-only.
 - PMEM crypto-erase requires `ndctl` (deferred to v0.7).
 - OpenPGP and X.509 signing are stubs (deferred to v2.0).
-- The Merkle tree is built but not yet signed or bound into the audit record (the signing happens over the canonical JSON, not the Merkle root — full Merkle-root signing arrives in v0.7).
+- The Merkle tree is built but not yet signed or bound into the audit record (the signing happens over the sorted-key JSON, not the Merkle root — full Merkle-root signing arrives in v0.7).
 
 ---
 

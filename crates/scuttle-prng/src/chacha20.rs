@@ -17,7 +17,7 @@ pub struct ChaCha20Prng;
 impl PrngProvider for ChaCha20Prng {
     fn name(&self) -> &'static str { "ChaCha20 (CSPRNG)" }
     fn capabilities(&self) -> &'static [&'static str] {
-        &[caps::CSPRNG, caps::STREAM_CIPHER, caps::FIPS_ELIGIBLE]
+        &[caps::CSPRNG, caps::STREAM_CIPHER]
     }
     fn min_seed_bytes(&self) -> usize { 44 } // 32-byte key + 12-byte nonce (RFC 8439 IETF)
     fn state_size(&self) -> usize { 64 }

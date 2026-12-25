@@ -4,14 +4,13 @@
 //! jobs across devices with configurable execution modes:
 //!   * **Sequential** — one job at a time, in order.
 //!   * **Parallel** — all jobs run concurrently (up to a max concurrency).
-//!   * **Priority** — higher-priority jobs preempt lower-priority ones.
-//!   * **Groups** — jobs are grouped; groups run sequentially, jobs within a
-//!     group run in parallel.
+//!   * **Priority** — jobs run one at a time, highest priority first
+//!     (submission order breaks ties). A running job is never preempted.
+//!   * **Groups** — jobs are grouped; groups run sequentially in the order
+//!     they first appear, jobs within a group run in parallel.
 //!
-//! v0.7 scope: sequential + parallel modes. Priority and groups are defined
-//! but scheduled for a future release+ (the scheduler API supports them; the implementation
-//! currently treats priority as "sort by priority then sequential" and groups
-//! as "sequential between groups, parallel within").
+//! When a job's cancel flag is raised (Ctrl-C), running jobs stop at the
+//! next block and jobs not yet started are reported as skipped.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,7 +18,7 @@ use std::time::Instant;
 use thiserror::Error;
 
 use scuttle_audit::AuditRecord;
-use scuttle_core::{run, JobOptions, WipeOutcome};
+use scuttle_core::{run, JobOptions};
 use scuttle_devices::NwipeDevice;
 use scuttle_hash::HashProvider;
 use scuttle_media::MediaDescriptor;
@@ -91,7 +90,21 @@ pub struct ScheduleResult {
     pub total_duration_sec: f64,
 }
 
-/// The scheduler. Build with `SchedulerBuilder`, run with `run()`.
+/// A job that was not started because the cancel flag is already raised.
+fn skipped_if_cancelled(device_path: PathBuf, options: &JobOptions) -> Option<ScheduledJobResult> {
+    let cancelled = options.cancel.as_ref()
+        .map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        .unwrap_or(false);
+    cancelled.then(|| ScheduledJobResult {
+        device_path,
+        success: false,
+        audit: None,
+        error: Some("not started: interrupted".into()),
+        duration_sec: 0.0,
+    })
+}
+
+/// The scheduler. Build with `Scheduler::new`, add jobs, call `run()`.
 pub struct Scheduler {
     jobs: Vec<JobSpec>,
     mode: ScheduleMode,
@@ -138,14 +151,15 @@ impl Scheduler {
             ScheduleMode::Priority => {
                 // Sort by priority descending, then run sequentially.
                 let mut sorted: Vec<&JobSpec> = self.jobs.iter().collect();
+                // sort_by is stable, so equal priorities keep submission order.
                 sorted.sort_by(|a, b| b.priority.cmp(&a.priority));
                 for job in sorted {
                     results.push(self.run_job(job));
                 }
             }
             ScheduleMode::Parallel => {
-                // For v0.7, we use a simple thread pool. Each job runs in
-                // its own thread, up to max_concurrency at a time.
+                // Each job runs in its own thread, at most max_concurrency
+                // at a time.
                 results = self.run_parallel();
             }
             ScheduleMode::Groups => {
@@ -180,6 +194,9 @@ impl Scheduler {
     }
 
     fn run_job(&self, job: &JobSpec) -> ScheduledJobResult {
+        if let Some(r) = skipped_if_cancelled(job.device_path.clone(), &job.options) {
+            return r;
+        }
         let start = Instant::now();
         let hash = resolve_hash(&job.hash_name);
         match run(
@@ -240,6 +257,11 @@ impl Scheduler {
             let tx = tx.clone();
             handles.push(thread::spawn(move || {
                 let _token = rx.lock().unwrap().recv().ok();
+                if let Some(r) = skipped_if_cancelled(device_path.clone(), &options) {
+                    results.lock().unwrap().push(r);
+                    tx.send(()).ok();
+                    return;
+                }
                 let start = Instant::now();
                 let hash = resolve_hash(&hash_name);
                 let prng_reg = PrngRegistry::default();
@@ -310,7 +332,6 @@ impl SchedulerBuilder {
 mod tests {
     use super::*;
     use scuttle_devices::{Bus, NwipeDevice};
-    use scuttle_hash::Sha256;
     use scuttle_methods::zero;
     use std::fs;
     use std::io::Write;

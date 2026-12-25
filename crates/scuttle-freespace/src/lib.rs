@@ -7,8 +7,10 @@
 //!   2. Compute the current free space.
 //!   3. Create one or more temporary files in the target directory and write
 //!      the wipe pattern (zeros, ones, or PRNG stream) into them until the
-//!      filesystem reports `0` bytes free.
-//!   4. (Optionally) verify each file by re-reading and comparing.
+//!      filesystem reports no space (ENOSPC), the quota is reached (EDQUOT)
+//!      or `max_total_bytes` is written.
+//!   4. Verify the files by re-reading and comparing (every pass, or the
+//!      last pass, as the verify level says).
 //!   5. Delete the temporary files.
 //!   6. Emit an audit certificate noting "freespace-only" mode, the
 //!      filesystem type, the bytes written, and the bytes verified.
@@ -24,8 +26,9 @@
 //!   * Satisfying "Clear" compliance regimes on active filesystems.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -34,7 +37,7 @@ use thiserror::Error;
 use scuttle_audit::{seed_digest_sha256, AuditRecord, PassResult};
 use scuttle_hash::HashProvider;
 use scuttle_methods::{MethodSpec, PassSpec};
-use scuttle_prng::{read_entropy, PrngProvider};
+use scuttle_prng::{read_entropy, PrngProvider, PrngState};
 use scuttle_verify::{VerifyLevel, VerifyResult};
 
 #[derive(Debug, Error)]
@@ -80,11 +83,22 @@ pub struct FreespaceOptions {
     /// spaces are filled with multiple files to keep individual file size
     /// manageable and to work around file-size limits (e.g. FAT32's 4 GiB).
     pub max_file_size: u64,
-    /// Optional progress callback: (bytes_written, bytes_total).
-    pub on_progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
+    /// Progress callback, called after every block:
+    /// `(pass_index, pass_total, bytes_done, bytes_total)` of the current pass.
+    pub on_progress: Option<FsProgressCb>,
     /// Directory to create temp files in (defaults to the target path itself).
     pub temp_dir: Option<PathBuf>,
+    /// Upper bound on the bytes written per pass. `None` fills the
+    /// filesystem until it reports no space (ENOSPC) or the quota is hit
+    /// (EDQUOT).
+    pub max_total_bytes: Option<u64>,
+    /// Raised by a signal handler or a UI: the job stops at the next block,
+    /// deletes its temp files and reports "aborted".
+    pub cancel: Option<Arc<AtomicBool>>,
 }
+
+/// Progress callback type, see [`FreespaceOptions::on_progress`].
+pub type FsProgressCb = Arc<dyn Fn(usize, usize, u64, u64) + Send + Sync>;
 
 impl Default for FreespaceOptions {
     fn default() -> Self {
@@ -95,6 +109,8 @@ impl Default for FreespaceOptions {
             max_file_size: 1024 * 1024 * 1024,  // 1 GiB per file
             on_progress: None,
             temp_dir: None,
+            max_total_bytes: None,
+            cancel: None,
         }
     }
 }
@@ -107,7 +123,10 @@ pub struct FreespaceOutcome {
     pub fs: FilesystemInfo,
     pub files_created: u32,
     pub files_deleted: u32,
-    pub temp_paths: Vec<PathBuf>,  // empty after successful cleanup
+    /// Temp files that could not be deleted (empty after a clean run).
+    pub temp_paths: Vec<PathBuf>,
+    /// True when the job stopped on the cancel flag.
+    pub aborted: bool,
 }
 
 /// Run a free-space-only wipe against the filesystem containing `target_path`.
@@ -135,7 +154,7 @@ pub fn run(
     let needs_prng = method.passes.iter().any(|p| matches!(p, PassSpec::PrngStream));
     let prng: Option<Arc<dyn PrngProvider>> = if needs_prng {
         Some(method.default_prng.clone()
-            .unwrap_or_else(|| Arc::new(scuttle_prng::ChaCha20Prng)))
+            .unwrap_or_else(|| scuttle_prng::default_provider()))
     } else { None };
 
     // Sample seed material for the PRNG; bound into the audit record.
@@ -191,157 +210,156 @@ pub fn run(
     ));
 
     // ----- 4. Run the method passes against free space -----
-    let mut all_temp_files: Vec<PathBuf> = Vec::new();
+    let pass_total = method.passes.len() * opts.rounds.max(1) as usize;
     let mut passes_results: Vec<PassResult> = Vec::new();
+    let mut final_verify: Option<VerifyResult> = None;
     let mut total_bytes_written: u64 = 0;
     let mut total_bytes_verified: u64 = 0;
-    let overall_ok = true;
+    let mut overall_ok = true;
+    let mut aborted = false;
+    let mut files_created: u32 = 0;
+    let mut files_deleted: u32 = 0;
+    let mut undeleted: Vec<PathBuf> = Vec::new();
     let job_start = Instant::now();
+    let mut pass_index = 0usize;
 
-    for round in 0..opts.rounds {
-        for (pass_idx, p) in method.passes.iter().enumerate() {
+    'rounds: for round in 0..opts.rounds.max(1) {
+        for p in method.passes.iter() {
+            pass_index += 1;
+            let is_last = pass_index == pass_total;
             let pass_start = Instant::now();
             let kind_str = match p {
                 PassSpec::StaticPattern(_) => "static_pattern",
                 PassSpec::PrngStream => "prng_stream",
                 PassSpec::FinalZero => "final_zero",
             };
-
             log::info!(
-                "freespace-only: pass {}/{} (round {}/{}): {}",
-                pass_idx + 1, method.passes.len(), round + 1, opts.rounds, method.label,
+                "freespace-only: pass {pass_index}/{pass_total} (round {}/{}): {}",
+                round + 1, opts.rounds, method.label,
             );
 
-            // Re-probe free space before each pass (the previous pass's temp
-            // files were deleted, so free space should be available again).
-            let (_, _, current_free) = free_space(&target_path)?;
-            if current_free == 0 {
-                log::warn!("freespace-only: free space is zero before pass {}; skipping", pass_idx + 1);
+            // Free space is re-read before each pass: the previous pass's
+            // temp files have been deleted again.
+            let (_, _, current_free) = free_space(target_path)?;
+            let target = opts.max_total_bytes.map_or(current_free, |m| m.min(current_free));
+            if target == 0 {
+                log::warn!("freespace-only: no free space before pass {pass_index}; skipping");
                 continue;
             }
 
-            let (bytes_written, temp_files) = fill_free_space(
-                &temp_dir, current_free, p, prng.as_deref(), &seed, opts,
-            )?;
-            total_bytes_written += bytes_written;
-            all_temp_files.extend(temp_files.iter().cloned());
+            let ctx = PassCtx { pass_index, pass_total, opts };
+            let fill = FillKind::of(p);
+            let filled = fill_free_space(&temp_dir, target, &fill, prng.as_deref(), &seed, &ctx);
+            let filled = match filled {
+                Ok(f) => f,
+                Err(e) => {
+                    // Do not leave temp files behind on an I/O error.
+                    remove_all(&e.files, &mut files_deleted, &mut undeleted);
+                    return Err(e.error);
+                }
+            };
+            files_created += filled.files.len() as u32;
+            total_bytes_written += filled.bytes;
+            if filled.stop_reason == StopReason::Cancelled {
+                audit.notes.push(format!(
+                    "interrupted during pass {pass_index}/{pass_total} after {} bytes", filled.bytes,
+                ));
+                remove_all(&filled.files, &mut files_deleted, &mut undeleted);
+                aborted = true;
+                break 'rounds;
+            }
+            log::info!("freespace-only: pass {pass_index} wrote {} bytes in {} file(s), stopped on {:?}",
+                filled.bytes, filled.files.len(), filled.stop_reason);
 
             let dur = pass_start.elapsed().as_secs_f64();
-            let throughput_mbps = if dur > 0.0 {
-                (bytes_written as f64) / (1024.0 * 1024.0) / dur
-            } else { 0.0 };
+            let throughput_mbps = if dur > 0.0 { filled.bytes as f64 / (1024.0 * 1024.0) / dur } else { 0.0 };
 
-            // Verify (optional): re-read each temp file and compare.
-            let verify_result: Option<VerifyResult> = if matches!(opts.verify, VerifyLevel::EveryPass) {
-                let mut verified: u64 = 0;
-                let mut ok = true;
-                for tf in &temp_files {
-                    let mut f = File::open(tf).map_err(|e| FreespaceError::Io {
-                        path: tf.display().to_string(), source: e,
-                    })?;
-                    let meta = f.metadata().map_err(|e| FreespaceError::Io {
-                        path: tf.display().to_string(), source: e,
-                    })?;
-                    let sz = meta.len();
-                    match p {
-                        PassSpec::StaticPattern(pat) => {
-                            let r = verify_static_pattern_file(&mut f, sz, pat, opts.io_block);
-                            if r.is_err() { ok = false; }
+            let wants_verify = match opts.verify {
+                VerifyLevel::None => false,
+                VerifyLevel::EveryPass => true,
+                _ => is_last,
+            };
+            let verify_result = if wants_verify {
+                match verify_files(&filled.files, &fill, prng.as_deref(), &seed, &ctx) {
+                    Ok((v, bytes)) => {
+                        total_bytes_verified += bytes;
+                        if !v.ok {
+                            overall_ok = false;
+                            audit.notes.push(format!(
+                                "pass {pass_index}: verification found {} mismatching block(s)",
+                                v.failed_ranges_count,
+                            ));
                         }
-                        PassSpec::PrngStream => {
-                            if let Some(prng) = prng.as_deref() {
-                                let r = verify_prng_stream_file(&mut f, sz, prng, &seed, opts.io_block);
-                                if r.is_err() { ok = false; }
-                            }
-                        }
-                        PassSpec::FinalZero => {
-                            let r = verify_static_pattern_file(&mut f, sz, &[0x00], opts.io_block);
-                            if r.is_err() { ok = false; }
-                        }
+                        Some(v)
                     }
-                    verified += sz;
+                    Err(VerifyOutcome::Cancelled) => {
+                        audit.notes.push(format!("interrupted while verifying pass {pass_index}/{pass_total}"));
+                        aborted = true;
+                        None
+                    }
+                    Err(VerifyOutcome::Error(e)) => {
+                        remove_all(&filled.files, &mut files_deleted, &mut undeleted);
+                        return Err(e);
+                    }
                 }
-                total_bytes_verified += verified;
-                Some(VerifyResult {
-                    level: 1, pass: pass_idx as i32, ok,
-                    failed_ranges_count: if ok { 0 } else { 1 },
-                    hash_hex: None,
-                    failed_ranges: Vec::new(), stats: None,
-                })
             } else { None };
 
-            if let Some(cb) = &opts.on_progress {
-                cb(bytes_written, current_free);
-            }
-
             passes_results.push(PassResult {
-                index: pass_idx + 1 + (round as usize) * method.passes.len(),
+                index: pass_index,
                 kind: kind_str.into(),
-                bytes_written,
+                bytes_written: filled.bytes,
                 duration_sec: dur,
                 throughput_mbps,
-                seed_digest_hex: if matches!(p, PassSpec::PrngStream) {
-                    Some(seed_digest.clone())
-                } else { None },
+                seed_digest_hex: matches!(p, PassSpec::PrngStream).then(|| seed_digest.clone()),
                 verify: verify_result.as_ref().map(Into::into),
             });
+            if is_last {
+                final_verify = verify_result;
+            }
 
             // Delete this pass's temp files before the next pass starts.
-            for tf in &temp_files {
-                if let Err(e) = std::fs::remove_file(tf) {
-                    log::warn!("freespace-only: failed to delete temp file {}: {}", tf.display(), e);
-                }
+            remove_all(&filled.files, &mut files_deleted, &mut undeleted);
+            if aborted {
+                break 'rounds;
             }
-            all_temp_files.clear();
-
-            
         }
-        
     }
 
-    // ----- 5. Final-pass verification: hash all temp files (re-created? no —
-    //           they're already deleted). For freespace-only we instead
-    //           compute a hash over the free-space region's post-state by
-    //           re-creating one small probe file. For v0.3 we just record
-    //           "verify=final" as the per-pass result and skip a separate
-    //           final hash.
-    let final_verify: Option<VerifyResult> = if overall_ok {
-        Some(VerifyResult {
-            level: 1, pass: -1, ok: true,
-            failed_ranges_count: 0, hash_hex: None,
-            failed_ranges: Vec::new(), stats: None,
-        })
-    } else { None };
+    if !undeleted.is_empty() {
+        overall_ok = false;
+        audit.notes.push(format!("{} temp file(s) could not be deleted", undeleted.len()));
+    }
 
-    // ----- 6. Re-probe free space (should be ~back to original) -----
-    let (_, _, free_after) = free_space(&target_path)?;
+    // ----- 5. Re-probe free space (should be ~back to original) -----
+    let (_, _, free_after) = free_space(target_path)?;
     let mut fs_info = fs_info;
     fs_info.free_bytes_after = Some(free_after);
 
-    // ----- 7. Finalize audit record -----
+    // ----- 6. Finalize audit record -----
     let duration_sec = job_start.elapsed().as_secs_f64();
     let avg_bw = if duration_sec > 0.0 {
         (total_bytes_written as f64) / (1024.0 * 1024.0) / duration_sec
     } else { 0.0 };
+    let ok = overall_ok && !aborted;
     audit.passes = passes_results;
     audit.final_verify = final_verify.as_ref().map(Into::into);
     audit.duration_sec = duration_sec;
     audit.avg_bandwidth_mbps = avg_bw;
     audit.bytes_written = total_bytes_written;
     audit.bytes_verified = total_bytes_verified;
-    audit.result = if overall_ok { "success".into() } else { "failure".into() };
+    audit.result = if aborted { "aborted" } else if ok { "success" } else { "failure" }.into();
     audit.notes.push(format!(
-        "freespace-only mode: free_bytes_after={}, temp_files_created_and_deleted={}",
-        free_after, all_temp_files.len(),
+        "freespace-only mode: free_bytes_after={free_after}, temp_files_created={files_created}, temp_files_deleted={files_deleted}",
     ));
 
     Ok(FreespaceOutcome {
         audit,
-        ok: overall_ok,
+        ok,
         fs: fs_info,
-        files_created: 0, // tracked across passes; not currently accumulated
-        files_deleted: 0,
-        temp_paths: Vec::new(), // all deleted
+        files_created,
+        files_deleted,
+        temp_paths: undeleted,
+        aborted,
     })
 }
 
@@ -447,182 +465,297 @@ fn decode_mount_escape(s: &str) -> String {
 // File-fill logic
 // ---------------------------------------------------------------------------
 
-/// Fill free space with the given pattern. Returns (bytes_written, temp_files).
+/// Shared per-pass context.
+struct PassCtx<'a> {
+    pass_index: usize,
+    pass_total: usize,
+    opts: &'a FreespaceOptions,
+}
+
+impl PassCtx<'_> {
+    fn cancelled(&self) -> bool {
+        self.opts.cancel.as_ref().map(|c| c.load(Ordering::Relaxed)).unwrap_or(false)
+    }
+    fn report(&self, done: u64, total: u64) {
+        if let Some(cb) = &self.opts.on_progress {
+            cb(self.pass_index, self.pass_total, done, total);
+        }
+    }
+}
+
+/// The data a pass writes.
+enum FillKind<'a> {
+    Pattern(&'a [u8]),
+    Prng,
+}
+
+impl<'a> FillKind<'a> {
+    fn of(p: &'a PassSpec) -> Self {
+        match p {
+            PassSpec::StaticPattern(pat) => FillKind::Pattern(pat),
+            PassSpec::FinalZero => FillKind::Pattern(&[0x00]),
+            PassSpec::PrngStream => FillKind::Prng,
+        }
+    }
+}
+
+/// Produces the fill stream. A pattern restarts at every block; a PRNG
+/// stream runs on across all files of the pass.
+enum Generator {
+    Pattern(Vec<u8>),
+    Prng(Box<dyn PrngState>),
+}
+
+impl Generator {
+    fn new(fill: &FillKind<'_>, prng: Option<&dyn PrngProvider>, seed: &[u8], io_block: usize)
+        -> Result<Self, FreespaceError>
+    {
+        match fill {
+            FillKind::Pattern(pat) => {
+                if pat.is_empty() {
+                    return Err(FreespaceError::Prng("empty fill pattern".into()));
+                }
+                Ok(Generator::Pattern((0..io_block).map(|i| pat[i % pat.len()]).collect()))
+            }
+            FillKind::Prng => {
+                let prng = prng.ok_or_else(|| FreespaceError::Prng(
+                    "PrngStream pass requested but no PRNG provider".into()))?;
+                prng.init(seed).map(Generator::Prng).map_err(|e| FreespaceError::Prng(e.to_string()))
+            }
+        }
+    }
+
+    fn next(&mut self, out: &mut [u8]) -> Result<(), FreespaceError> {
+        match self {
+            Generator::Pattern(block) => {
+                out.copy_from_slice(&block[..out.len()]);
+                Ok(())
+            }
+            Generator::Prng(state) => state.generate(out).map_err(|e| FreespaceError::Prng(e.to_string())),
+        }
+    }
+}
+
+/// Why a fill pass stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopReason {
+    /// The byte budget (free space at the start or `max_total_bytes`) is used up.
+    Budget,
+    /// The filesystem reported ENOSPC.
+    NoSpace,
+    /// The user's quota is exhausted (EDQUOT).
+    Quota,
+    Cancelled,
+}
+
+struct Filled {
+    bytes: u64,
+    files: Vec<PathBuf>,
+    stop_reason: StopReason,
+}
+
+/// A failed fill: the error plus the temp files already created.
+struct FillError {
+    error: FreespaceError,
+    files: Vec<PathBuf>,
+}
+
+fn is_full(e: &std::io::Error) -> Option<StopReason> {
+    match e.raw_os_error() {
+        Some(libc::ENOSPC) => Some(StopReason::NoSpace),
+        Some(libc::EDQUOT) => Some(StopReason::Quota),
+        _ => None,
+    }
+}
+
+/// Fill free space with the pass's data, in files of at most
+/// `max_file_size` bytes, until the budget is used or the filesystem is full.
 fn fill_free_space(
     temp_dir: &Path,
-    target_bytes: u64,
-    pass: &PassSpec,
+    budget: u64,
+    fill: &FillKind<'_>,
     prng: Option<&dyn PrngProvider>,
     seed: &[u8],
-    opts: &FreespaceOptions,
-) -> Result<(u64, Vec<PathBuf>), FreespaceError> {
-    let mut total_written: u64 = 0;
-    let mut temp_files = Vec::new();
-    let mut file_index: u32 = 0;
+    ctx: &PassCtx<'_>,
+) -> Result<Filled, FillError> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let res = fill_inner(temp_dir, budget, fill, prng, seed, ctx, &mut files);
+    match res {
+        Ok((bytes, stop_reason)) => Ok(Filled { bytes, files, stop_reason }),
+        Err(error) => Err(FillError { error, files }),
+    }
+}
 
-    while total_written < target_bytes {
-        // Check current free space (it decreases as we write).
-        let (_, _, current_free) = free_space(temp_dir)?;
-        if current_free == 0 { break; }
-        let this_file_budget = current_free.min(opts.max_file_size)
-            .min(target_bytes - total_written);
+fn fill_inner(
+    temp_dir: &Path,
+    budget: u64,
+    fill: &FillKind<'_>,
+    prng: Option<&dyn PrngProvider>,
+    seed: &[u8],
+    ctx: &PassCtx<'_>,
+    files: &mut Vec<PathBuf>,
+) -> Result<(u64, StopReason), FreespaceError> {
+    let io_block = ctx.opts.io_block.max(1);
+    let max_file = ctx.opts.max_file_size.max(io_block as u64);
+    let mut gen = Generator::new(fill, prng, seed, io_block)?;
+    let mut buf = vec![0u8; io_block];
+    let mut total: u64 = 0;
 
-        let file_name = format!(
-            "scuttle-freespace-{}-{}.bin",
-            uuid::Uuid::new_v4().simple(),
-            file_index,
-        );
-        file_index += 1;
-        let file_path = temp_dir.join(&file_name);
-
-        let mut f = OpenOptions::new()
-            .write(true).create_new(true).truncate(true)
-            .open(&file_path)
-            .map_err(|e| FreespaceError::Io {
-                path: file_path.display().to_string(), source: e,
-            })?;
-
-        let written = match pass {
-            PassSpec::StaticPattern(pat) => {
-                write_static_pattern_to_file(&mut f, this_file_budget, pat, opts.io_block)?
-            }
-            PassSpec::FinalZero => {
-                write_static_pattern_to_file(&mut f, this_file_budget, &[0x00], opts.io_block)?
-            }
-            PassSpec::PrngStream => {
-                let prng = prng.ok_or_else(|| FreespaceError::Prng(
-                    "PrngStream pass requested but no PRNG provider".into(),
-                ))?;
-                write_prng_stream_to_file(&mut f, this_file_budget, prng, seed, opts.io_block)?
-            }
+    while total < budget {
+        let path = temp_dir.join(format!(
+            "scuttle-freespace-{}-{}.bin", uuid::Uuid::new_v4().simple(), files.len(),
+        ));
+        let mut f = match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => f,
+            Err(e) => match is_full(&e) {
+                Some(r) => return Ok((total, r)),
+                None => return Err(FreespaceError::Io { path: path.display().to_string(), source: e }),
+            },
         };
-        f.sync_data().map_err(|e| FreespaceError::Io {
-            path: file_path.display().to_string(), source: e,
-        })?;
+        files.push(path.clone());
+        let io_err = |e| FreespaceError::Io { path: path.display().to_string(), source: e };
+
+        let file_budget = max_file.min(budget - total);
+        let mut in_file: u64 = 0;
+        let mut stop: Option<StopReason> = None;
+        while in_file < file_budget {
+            if ctx.cancelled() {
+                stop = Some(StopReason::Cancelled);
+                break;
+            }
+            let n = (io_block as u64).min(file_budget - in_file) as usize;
+            gen.next(&mut buf[..n])?;
+            // write() instead of write_all() so a short write at ENOSPC is
+            // counted exactly.
+            let mut off = 0;
+            while off < n {
+                match f.write(&buf[off..n]) {
+                    Ok(0) => { stop = Some(StopReason::NoSpace); break; }
+                    Ok(w) => off += w,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => match is_full(&e) {
+                        Some(r) => { stop = Some(r); break; }
+                        None => return Err(io_err(e)),
+                    },
+                }
+            }
+            in_file += off as u64;
+            total += off as u64;
+            ctx.report(total, budget);
+            if stop.is_some() { break; }
+        }
+        // ENOSPC can also surface at sync time on delayed-allocation
+        // filesystems; that still means the filesystem is full.
+        if let Err(e) = f.sync_data() {
+            match is_full(&e) {
+                Some(r) => stop = stop.or(Some(r)),
+                None => return Err(io_err(e)),
+            }
+        }
         drop(f);
-
-        total_written += written;
-        temp_files.push(file_path);
-
-        if let Some(cb) = &opts.on_progress {
-            cb(total_written, target_bytes);
+        if in_file == 0 {
+            // An empty file adds nothing; remove it right away.
+            if std::fs::remove_file(&path).is_ok() {
+                files.pop();
+            }
+        }
+        if let Some(r) = stop {
+            return Ok((total, r));
         }
     }
-
-    Ok((total_written, temp_files))
+    Ok((total, StopReason::Budget))
 }
 
-/// Write a static pattern to a file, repeating the pattern to fill `size` bytes.
-/// Unlike the block-device version in scuttle-verify, this writes to a File
-/// (not a block device) and uses file-friendly I/O.
-fn write_static_pattern_to_file(
-    f: &mut File,
-    size: u64,
-    pattern: &[u8],
-    io_block: usize,
-) -> Result<u64, FreespaceError> {
-    assert!(!pattern.is_empty());
-    let mut buf = vec![0u8; io_block];
-    for (i, b) in buf.iter_mut().enumerate() {
-        *b = pattern[i % pattern.len()];
-    }
-    let mut remaining = size as usize;
-    let mut written: u64 = 0;
-    while remaining > 0 {
-        let n = buf.len().min(remaining);
-        f.write_all(&buf[..n]).map_err(|e| FreespaceError::Io {
-            path: "(freespace temp file)".into(), source: e,
-        })?;
-        remaining -= n;
-        written += n as u64;
-    }
-    Ok(written)
+enum VerifyOutcome {
+    Cancelled,
+    Error(FreespaceError),
 }
 
-/// Write a PRNG stream to a file.
-fn write_prng_stream_to_file(
-    f: &mut File,
-    size: u64,
-    prng: &dyn PrngProvider,
+impl From<FreespaceError> for VerifyOutcome {
+    fn from(e: FreespaceError) -> Self { VerifyOutcome::Error(e) }
+}
+
+/// Re-read the pass's files in creation order and compare them with the
+/// regenerated fill. Returns the result and the bytes read.
+fn verify_files(
+    files: &[PathBuf],
+    fill: &FillKind<'_>,
+    prng: Option<&dyn PrngProvider>,
     seed: &[u8],
-    io_block: usize,
-) -> Result<u64, FreespaceError> {
-    let mut state = prng.init(seed).map_err(|e| FreespaceError::Prng(e.to_string()))?;
-    let mut buf = vec![0u8; io_block];
-    let mut remaining = size as usize;
-    let mut written: u64 = 0;
-    while remaining > 0 {
-        let n = buf.len().min(remaining);
-        state.generate(&mut buf[..n]).map_err(|e| FreespaceError::Prng(e.to_string()))?;
-        f.write_all(&buf[..n]).map_err(|e| FreespaceError::Io {
-            path: "(freespace temp file)".into(), source: e,
-        })?;
-        remaining -= n;
-        written += n as u64;
-    }
-    Ok(written)
-}
-
-/// Verify a static-pattern file by re-reading and comparing.
-fn verify_static_pattern_file(
-    f: &mut File,
-    size: u64,
-    pattern: &[u8],
-    io_block: usize,
-) -> Result<(), FreespaceError> {
-    f.seek(SeekFrom::Start(0)).map_err(|e| FreespaceError::Io {
-        path: "(freespace temp file)".into(), source: e,
-    })?;
+    ctx: &PassCtx<'_>,
+) -> Result<(VerifyResult, u64), VerifyOutcome> {
+    let io_block = ctx.opts.io_block.max(1);
+    let mut gen = Generator::new(fill, prng, seed, io_block)?;
     let mut buf = vec![0u8; io_block];
     let mut expected = vec![0u8; io_block];
-    for (i, b) in expected.iter_mut().enumerate() {
-        *b = pattern[i % pattern.len()];
+    let mut sizes = Vec::with_capacity(files.len());
+    for tf in files {
+        let len = std::fs::metadata(tf)
+            .map_err(|e| FreespaceError::Io { path: tf.display().to_string(), source: e })?
+            .len();
+        sizes.push(len);
     }
-    let mut remaining = size as usize;
-    while remaining > 0 {
-        let n = buf.len().min(remaining);
-        f.read_exact(&mut buf[..n]).map_err(|e| FreespaceError::Io {
-            path: "(freespace temp file)".into(), source: e,
-        })?;
-        if buf[..n] != expected[..n] {
-            return Err(FreespaceError::Verify(scuttle_verify::VerifyError::SectorMismatches {
-                count: 1,
-            }));
+    let total: u64 = sizes.iter().sum();
+    let mut done: u64 = 0;
+    let mut mismatches: u64 = 0;
+    let mut failed_ranges = Vec::new();
+
+    for (tf, &len) in files.iter().zip(&sizes) {
+        let io_err = |e| FreespaceError::Io { path: tf.display().to_string(), source: e };
+        let mut f = File::open(tf).map_err(io_err)?;
+        let mut pos: u64 = 0;
+        while pos < len {
+            if ctx.cancelled() {
+                return Err(VerifyOutcome::Cancelled);
+            }
+            let n = (io_block as u64).min(len - pos) as usize;
+            f.read_exact(&mut buf[..n]).map_err(io_err)?;
+            // The writer's last block in a file can be short; the generator
+            // was advanced by exactly the bytes that reached the file.
+            gen.next(&mut expected[..n])?;
+            if buf[..n] != expected[..n] {
+                mismatches += 1;
+                if failed_ranges.len() < 1024 {
+                    failed_ranges.push(scuttle_verify::FailedRange {
+                        start_lba: pos / 512,
+                        end_lba: (pos + n as u64).div_ceil(512),
+                        expected_hex: hex::encode(&expected[..n.min(16)]),
+                        actual_hex: hex::encode(&buf[..n.min(16)]),
+                    });
+                }
+            }
+            pos += n as u64;
+            done += n as u64;
+            ctx.report(done, total);
         }
-        remaining -= n;
     }
-    Ok(())
+    let level = match ctx.opts.verify {
+        VerifyLevel::EveryPass => 2,
+        _ => 1,
+    };
+    Ok((VerifyResult {
+        level,
+        pass: if ctx.pass_index == ctx.pass_total { -1 } else { ctx.pass_index as i32 },
+        ok: mismatches == 0,
+        failed_ranges_count: mismatches,
+        hash_hex: None,
+        failed_ranges,
+        stats: None,
+    }, done))
 }
 
-/// Verify a PRNG-stream file by re-deriving the stream and comparing.
-fn verify_prng_stream_file(
-    f: &mut File,
-    size: u64,
-    prng: &dyn PrngProvider,
-    seed: &[u8],
-    io_block: usize,
-) -> Result<(), FreespaceError> {
-    f.seek(SeekFrom::Start(0)).map_err(|e| FreespaceError::Io {
-        path: "(freespace temp file)".into(), source: e,
-    })?;
-    let mut state = prng.init(seed).map_err(|e| FreespaceError::Prng(e.to_string()))?;
-    let mut buf = vec![0u8; io_block];
-    let mut gen = vec![0u8; io_block];
-    let mut remaining = size as usize;
-    while remaining > 0 {
-        let n = buf.len().min(remaining);
-        f.read_exact(&mut buf[..n]).map_err(|e| FreespaceError::Io {
-            path: "(freespace temp file)".into(), source: e,
-        })?;
-        state.generate(&mut gen[..n]).map_err(|e| FreespaceError::Prng(e.to_string()))?;
-        if buf[..n] != gen[..n] {
-            return Err(FreespaceError::Verify(scuttle_verify::VerifyError::SectorMismatches {
-                count: 1,
-            }));
+/// Delete temp files, counting successes and keeping failures.
+fn remove_all(files: &[PathBuf], deleted: &mut u32, undeleted: &mut Vec<PathBuf>) {
+    for tf in files {
+        match std::fs::remove_file(tf) {
+            Ok(()) => *deleted += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => *deleted += 1,
+            Err(e) => {
+                log::warn!("freespace-only: failed to delete temp file {}: {}", tf.display(), e);
+                undeleted.push(tf.clone());
+            }
         }
-        remaining -= n;
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -632,6 +765,10 @@ mod tests {
     use scuttle_methods::zero;
     use scuttle_prng::ChaCha20Prng;
     use std::fs;
+
+    /// Tests write at most this much per pass, so they never fill the
+    /// shared temp filesystem.
+    const TEST_BUDGET: u64 = 24 * 1024 * 1024;
 
     fn temp_dir() -> PathBuf {
         let p = std::env::temp_dir().join(format!("scuttle-fs-{}", uuid::Uuid::new_v4()));
@@ -667,6 +804,7 @@ mod tests {
             io_block: 64 * 1024,
             max_file_size: 8 * 1024 * 1024,  // 8 MiB per file
             verify: VerifyLevel::None,
+            max_total_bytes: Some(TEST_BUDGET),
             ..Default::default()
         };
         let method = zero();
@@ -702,6 +840,7 @@ mod tests {
             io_block: 64 * 1024,
             max_file_size: 4 * 1024 * 1024,
             verify: VerifyLevel::None,
+            max_total_bytes: Some(TEST_BUDGET),
             ..Default::default()
         };
         let outcome = run(&dir, &method, &Sha256, &opts).unwrap();
@@ -721,11 +860,74 @@ mod tests {
             io_block: 64 * 1024,
             max_file_size: 4 * 1024 * 1024,
             verify: VerifyLevel::None,
+            max_total_bytes: Some(TEST_BUDGET),
             ..Default::default()
         };
         let outcome = run(&dir, &zero(), &Sha256, &opts).unwrap();
         assert!(outcome.audit.media.media_class.starts_with("freespace_"));
         assert!(outcome.audit.media.rationale.contains("User data is not touched"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn freespace_budget_is_respected_and_counted() {
+        let dir = temp_dir();
+        let opts = FreespaceOptions {
+            io_block: 64 * 1024,
+            max_file_size: 1024 * 1024,
+            verify: VerifyLevel::None,
+            max_total_bytes: Some(5 * 1024 * 1024 + 4096),
+            ..Default::default()
+        };
+        let outcome = run(&dir, &zero(), &Sha256, &opts).unwrap();
+        assert!(outcome.ok);
+        assert_eq!(outcome.audit.bytes_written, 5 * 1024 * 1024 + 4096);
+        assert_eq!(outcome.files_created, 6);
+        assert_eq!(outcome.files_deleted, 6);
+        assert!(outcome.temp_paths.is_empty());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn freespace_verify_reads_back_prng_files() {
+        let dir = temp_dir();
+        let prng: Arc<dyn PrngProvider> = Arc::new(ChaCha20Prng);
+        let opts = FreespaceOptions {
+            io_block: 64 * 1024,
+            max_file_size: 1024 * 1024 + 100,
+            verify: VerifyLevel::EveryPass,
+            max_total_bytes: Some(3 * 1024 * 1024),
+            ..Default::default()
+        };
+        let outcome = run(&dir, &scuttle_methods::random(prng), &Sha256, &opts).unwrap();
+        assert!(outcome.ok, "{:?}", outcome.audit.notes);
+        assert_eq!(outcome.audit.bytes_verified, 3 * 1024 * 1024);
+        assert!(outcome.audit.final_verify.as_ref().unwrap().ok);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn freespace_cancel_removes_temp_files() {
+        let dir = temp_dir();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c2 = cancel.clone();
+        let opts = FreespaceOptions {
+            io_block: 64 * 1024,
+            max_file_size: 1024 * 1024,
+            verify: VerifyLevel::None,
+            max_total_bytes: Some(TEST_BUDGET),
+            cancel: Some(cancel),
+            on_progress: Some(Arc::new(move |_, _, done, _| {
+                if done >= 2 * 1024 * 1024 { c2.store(true, Ordering::Relaxed); }
+            })),
+            ..Default::default()
+        };
+        let outcome = run(&dir, &zero(), &Sha256, &opts).unwrap();
+        assert!(outcome.aborted);
+        assert_eq!(outcome.audit.result, "aborted");
+        assert_eq!(outcome.audit.bytes_written, 2 * 1024 * 1024);
+        let leftovers = fs::read_dir(&dir).unwrap().count();
+        assert_eq!(leftovers, 0);
         fs::remove_dir_all(&dir).ok();
     }
 }

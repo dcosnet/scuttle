@@ -3,6 +3,8 @@ name = "scuttle-tui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 description = "Layer 13 - Classic terminal-style TUI for Scuttle"
 authors.workspace = true
 homepage.workspace = true
@@ -19,10 +21,10 @@ scuttle-verify     = { workspace = true }
 scuttle-audit      = { workspace = true }
 scuttle-policy     = { workspace = true }
 scuttle-core       = { workspace = true }
+scuttle-firmware = { workspace = true }
 scuttle-freespace  = { workspace = true }
 scuttle-pdf        = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
 thiserror.workspace = true
 log.workspace = true
-anyhow.workspace = true

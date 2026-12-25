@@ -1,15 +1,16 @@
 //! Layer 7 - Audit record signing.
 //!
-//! Bind a scuttle audit record to an operator identity via Ed25519 digital
-//! signatures. Per `docs/MANIFEST.md` §5 Layer 7 and §6.4, scuttle supports
-//! three signer backends:
-//!   * Ed25519 (this crate, fully implemented using `ed25519-dalek`)
-//!   * OpenPGP (backend not available in this release; uses `gpgme`)
-//!   * X.509 (backend not available in this release; uses OpenSSL)
+//! Bind a scuttle audit record to an operator identity with a detached
+//! signature over its sorted-key JSON (the exact bytes of a JSON
+//! certificate written by `scuttle wipe`). Per `docs/MANIFEST.md` §5
+//! Layer 7 and §6.4, three signer backends:
+//!   * Ed25519, in-process via `ed25519-dalek`.
+//!   * OpenPGP, through the system `gpg` (GnuPG 2): a binary detached
+//!     signature made with the operator's secret key.
+//!   * X.509, through the system `openssl`: a detached DER CMS (PKCS#7)
+//!     signature made with the operator's certificate and private key.
 //!
-//! v0.5 scope: Ed25519 sign + verify. The signer signs the canonical JSON
-//! serialization of the audit record. The signature is detached and
-//! serialized as a hex string for embedding in the certificate.
+//! Every signature is stored hex-encoded in [`SignatureResult`].
 //!
 //! Key management: scuttle does NOT generate or store private keys. The
 //! operator provides a key file (raw 32-byte seed) or a key fingerprint for
@@ -30,10 +31,10 @@ pub enum SigningError {
     Ed25519(String),
     #[error("invalid key length: expected 32, got {0}")]
     InvalidKeyLength(usize),
-    #[error("OpenPGP signing is not available in this release")]
-    OpenPgpNotImplemented,
-    #[error("X.509 signing is not available in this release")]
-    X509NotImplemented,
+    #[error("{tool} failed: {detail}")]
+    Tool { tool: &'static str, detail: String },
+    #[error("bad signature encoding: {0}")]
+    Encoding(String),
 }
 
 /// Signer backend kind.
@@ -50,7 +51,7 @@ pub struct SignatureResult {
     pub algorithm: String,         // "ed25519", "openpgp", "x509"
     pub signature_hex: String,
     pub key_fingerprint: String,   // hex SHA-256 of the public key
-    pub signed_payload_hash: String, // hex SHA-256 of the canonical JSON that was signed
+    pub signed_payload_hash: String, // hex SHA-256 of the sorted-key JSON that was signed
 }
 
 /// Load an Ed25519 signing key from a 32-byte seed file.
@@ -63,6 +64,14 @@ pub fn load_ed25519_key(path: &Path) -> Result<SigningKey, SigningError> {
     Ok(SigningKey::from_bytes(&seed))
 }
 
+/// Load an Ed25519 public key from a file holding its raw 32 bytes.
+pub fn load_ed25519_public(path: &Path) -> Result<VerifyingKey, SigningError> {
+    let bytes = std::fs::read(path)?;
+    let arr: [u8; 32] = bytes.as_slice().try_into()
+        .map_err(|_| SigningError::InvalidKeyLength(bytes.len()))?;
+    VerifyingKey::from_bytes(&arr).map_err(|e| SigningError::Ed25519(e.to_string()))
+}
+
 /// Compute the SHA-256 fingerprint of a public key (hex-encoded).
 pub fn key_fingerprint(public_key: &VerifyingKey) -> String {
     use sha2::Digest;
@@ -73,14 +82,14 @@ pub fn key_fingerprint(public_key: &VerifyingKey) -> String {
 
 /// Sign an audit record with Ed25519. Returns the signature + key fingerprint.
 pub fn sign_ed25519(record: &AuditRecord, key: &SigningKey) -> Result<SignatureResult, SigningError> {
-    let canonical = record.to_canonical_json()
-        .map_err(|e| SigningError::Ed25519(format!("canonical JSON: {e}")))?;
-    let signature: Signature = key.sign(canonical.as_bytes());
+    let payload = record.to_sorted_json()
+        .map_err(|e| SigningError::Ed25519(format!("sorted-key JSON: {e}")))?;
+    let signature: Signature = key.sign(payload.as_bytes());
     let verifying = key.verifying_key();
     let fp = key_fingerprint(&verifying);
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
-    h.update(canonical.as_bytes());
+    h.update(payload.as_bytes());
     let payload_hash = hex::encode(h.finalize());
     Ok(SignatureResult {
         algorithm: "ed25519".into(),
@@ -90,25 +99,14 @@ pub fn sign_ed25519(record: &AuditRecord, key: &SigningKey) -> Result<SignatureR
     })
 }
 
-/// Verify an Ed25519 signature against an audit record.
-///
-/// Note: this function cannot verify without the public key. Use
-/// `verify_ed25519_with_key` instead, which takes the verifying key.
-pub fn verify_ed25519(_record: &AuditRecord, sig: &SignatureResult) -> Result<bool, SigningError> {
-    if sig.algorithm != "ed25519" {
-        return Err(SigningError::Ed25519(format!("not an ed25519 signature: {}", sig.algorithm)));
-    }
-    Err(SigningError::Ed25519("use verify_ed25519_with_key (requires the public key)".into()))
-}
-
 /// Verify an Ed25519 signature against an audit record, given the verifying key.
 pub fn verify_ed25519_with_key(
     record: &AuditRecord,
     sig: &SignatureResult,
     public_key: &VerifyingKey,
 ) -> Result<bool, SigningError> {
-    let canonical = record.to_canonical_json()
-        .map_err(|e| SigningError::Ed25519(format!("canonical JSON: {e}")))?;
+    let payload = record.to_sorted_json()
+        .map_err(|e| SigningError::Ed25519(format!("sorted-key JSON: {e}")))?;
     let sig_bytes = hex::decode(&sig.signature_hex)
         .map_err(|e| SigningError::Ed25519(format!("hex decode: {e}")))?;
     if sig_bytes.len() != 64 {
@@ -116,11 +114,10 @@ pub fn verify_ed25519_with_key(
     }
     let sig_arr: [u8; 64] = sig_bytes.as_slice().try_into().unwrap();
     let signature = Signature::from_bytes(&sig_arr);
-    Ok(public_key.verify(canonical.as_bytes(), &signature).is_ok())
+    Ok(public_key.verify(payload.as_bytes(), &signature).is_ok())
 }
 
-/// Generate a new Ed25519 key pair (for testing — operators should supply
-/// their own keys).
+/// Generate a new Ed25519 key pair from the OS random source.
 pub fn generate_ed25519_keypair() -> (SigningKey, VerifyingKey) {
     use rand::rngs::OsRng;
     let mut csprng = OsRng;
@@ -129,10 +126,44 @@ pub fn generate_ed25519_keypair() -> (SigningKey, VerifyingKey) {
     (signing, verifying)
 }
 
-/// Signer backend trait (for future OpenPGP / X.509 backends).
+/// Generate an Ed25519 key pair and write it as `seed_path` (the raw 32-byte
+/// seed, mode 0600, never overwritten) and `seed_path.pub` (the raw 32-byte
+/// public key). Returns the public key's fingerprint.
+pub fn write_ed25519_keypair(seed_path: &Path) -> Result<(std::path::PathBuf, String), SigningError> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let (sk, vk) = generate_ed25519_keypair();
+    let mut pub_path = seed_path.as_os_str().to_owned();
+    pub_path.push(".pub");
+    let pub_path = std::path::PathBuf::from(pub_path);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true).create_new(true).mode(0o600)
+        .open(seed_path)?;
+    f.write_all(&sk.to_bytes())?;
+    f.sync_all()?;
+    let mut p = std::fs::OpenOptions::new()
+        .write(true).create_new(true).mode(0o644)
+        .open(&pub_path)?;
+    p.write_all(vk.as_bytes())?;
+    Ok((pub_path, key_fingerprint(&vk)))
+}
+
+/// Signer backend trait.
 pub trait SignerBackend: Send + Sync {
     fn kind(&self) -> SignerKind;
-    fn sign(&self, record: &AuditRecord) -> Result<SignatureResult, SigningError>;
+    /// Sign arbitrary bytes (a JSON certificate file, for example).
+    fn sign_bytes(&self, payload: &[u8]) -> Result<SignatureResult, SigningError>;
+    /// Sign the sorted-key JSON of an audit record.
+    fn sign(&self, record: &AuditRecord) -> Result<SignatureResult, SigningError> {
+        let payload = record.to_sorted_json()
+            .map_err(|e| SigningError::Encoding(format!("sorted-key JSON: {e}")))?;
+        self.sign_bytes(payload.as_bytes())
+    }
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(data))
 }
 
 /// Ed25519 signer backend (implements SignerBackend).
@@ -146,38 +177,233 @@ impl Ed25519Signer {
 
 impl SignerBackend for Ed25519Signer {
     fn kind(&self) -> SignerKind { SignerKind::Ed25519 }
-    fn sign(&self, record: &AuditRecord) -> Result<SignatureResult, SigningError> {
-        sign_ed25519(record, &self.key)
+    fn sign_bytes(&self, payload: &[u8]) -> Result<SignatureResult, SigningError> {
+        let signature: Signature = self.key.sign(payload);
+        Ok(SignatureResult {
+            algorithm: "ed25519".into(),
+            signature_hex: hex::encode(signature.to_bytes()),
+            key_fingerprint: key_fingerprint(&self.key.verifying_key()),
+            signed_payload_hash: sha256_hex(payload),
+        })
     }
 }
 
-/// OpenPGP signer backend (backend not available in this release).
-pub struct OpenPgpSigner;
+/// Verify an Ed25519 signature over raw bytes.
+pub fn verify_ed25519_bytes(payload: &[u8], sig: &SignatureResult, public_key: &VerifyingKey)
+    -> Result<bool, SigningError>
+{
+    let bytes = hex::decode(&sig.signature_hex).map_err(|e| SigningError::Encoding(e.to_string()))?;
+    let arr: [u8; 64] = bytes.as_slice().try_into()
+        .map_err(|_| SigningError::Ed25519(format!("bad signature length: {}", bytes.len())))?;
+    Ok(public_key.verify(payload, &Signature::from_bytes(&arr)).is_ok())
+}
+
+// ---------------------------------------------------------------------------
+// External tools
+// ---------------------------------------------------------------------------
+
+/// Run `cmd` with `stdin` fed in and return stdout; a non-zero exit is an error.
+fn run_tool(tool: &'static str, cmd: &mut std::process::Command, stdin: &[u8])
+    -> Result<Vec<u8>, SigningError>
+{
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| SigningError::Tool { tool, detail: format!("cannot run: {e}") })?;
+    // Feed stdin from a thread so a large payload cannot deadlock against
+    // a full stdout pipe.
+    let mut pipe = child.stdin.take().expect("stdin is piped");
+    let data = stdin.to_vec();
+    let writer = std::thread::spawn(move || pipe.write_all(&data));
+    let out = child.wait_with_output()?;
+    writer.join().map_err(|_| SigningError::Tool { tool, detail: "stdin writer panicked".into() })??;
+    if !out.status.success() {
+        return Err(SigningError::Tool {
+            tool,
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(out.stdout)
+}
+
+/// A private temp file removed on drop (mode 0600).
+struct TempFile(std::path::PathBuf);
+
+impl TempFile {
+    fn with(contents: &[u8]) -> Result<Self, SigningError> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut rnd = [0u8; 8];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut rnd);
+        let path = std::env::temp_dir().join(format!("scuttle-sig-{}", hex::encode(rnd)));
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+        f.write_all(contents)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpenPGP (gpg)
+// ---------------------------------------------------------------------------
+
+/// OpenPGP signer: `gpg --detach-sign` with the given secret key.
+#[derive(Debug, Clone, Default)]
+pub struct OpenPgpSigner {
+    /// Key ID, fingerprint or user ID passed to `--local-user`; `None` uses
+    /// gpg's default key.
+    pub key: Option<String>,
+    /// GnuPG home directory (`--homedir`); `None` uses gpg's default.
+    pub homedir: Option<std::path::PathBuf>,
+}
+
+impl OpenPgpSigner {
+    fn gpg(&self) -> std::process::Command {
+        let mut c = std::process::Command::new("gpg");
+        c.args(["--batch", "--no-tty", "--yes"]);
+        if let Some(h) = &self.homedir {
+            c.arg("--homedir").arg(h);
+        }
+        c
+    }
+
+    /// Fingerprint of the signing key, from gpg's colon listing.
+    fn fingerprint(&self) -> Result<String, SigningError> {
+        let mut c = self.gpg();
+        c.args(["--with-colons", "--list-secret-keys"]);
+        if let Some(k) = &self.key {
+            c.arg(k);
+        }
+        let out = run_tool("gpg", &mut c, &[])?;
+        String::from_utf8_lossy(&out).lines()
+            .find_map(|l| l.strip_prefix("fpr:").map(|r| r.trim_matches(':').to_string()))
+            .ok_or_else(|| SigningError::Tool { tool: "gpg", detail: "no secret key found".into() })
+    }
+}
 
 impl SignerBackend for OpenPgpSigner {
     fn kind(&self) -> SignerKind { SignerKind::OpenPgp }
-    fn sign(&self, _record: &AuditRecord) -> Result<SignatureResult, SigningError> {
-        Err(SigningError::OpenPgpNotImplemented)
+    fn sign_bytes(&self, payload: &[u8]) -> Result<SignatureResult, SigningError> {
+        let fingerprint = self.fingerprint()?;
+        let mut c = self.gpg();
+        c.args(["--detach-sign", "--digest-algo", "SHA256", "--local-user", &fingerprint, "--output", "-"]);
+        let sig = run_tool("gpg", &mut c, payload)?;
+        Ok(SignatureResult {
+            algorithm: "openpgp".into(),
+            signature_hex: hex::encode(sig),
+            key_fingerprint: fingerprint,
+            signed_payload_hash: sha256_hex(payload),
+        })
     }
 }
 
-/// X.509 signer backend (backend not available in this release).
-pub struct X509Signer;
+/// Verify an OpenPGP detached signature with the keys in `homedir` (or
+/// gpg's default keyring). Returns the signer's fingerprint when valid.
+pub fn verify_openpgp_bytes(payload: &[u8], sig: &SignatureResult, homedir: Option<&Path>)
+    -> Result<Option<String>, SigningError>
+{
+    let raw = hex::decode(&sig.signature_hex).map_err(|e| SigningError::Encoding(e.to_string()))?;
+    let sigfile = TempFile::with(&raw)?;
+    let mut c = std::process::Command::new("gpg");
+    c.args(["--batch", "--no-tty", "--status-fd", "1"]);
+    if let Some(h) = homedir {
+        c.arg("--homedir").arg(h);
+    }
+    c.arg("--verify").arg(&sigfile.0).arg("-");
+    let out = match run_tool("gpg", &mut c, payload) {
+        Ok(o) => o,
+        Err(SigningError::Tool { .. }) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(String::from_utf8_lossy(&out).lines()
+        .find_map(|l| l.strip_prefix("[GNUPG:] VALIDSIG "))
+        .and_then(|r| r.split_whitespace().next().map(str::to_string)))
+}
+
+// ---------------------------------------------------------------------------
+// X.509 / CMS (openssl)
+// ---------------------------------------------------------------------------
+
+/// X.509 signer: a detached DER CMS signature by `openssl cms -sign`.
+#[derive(Debug, Clone)]
+pub struct X509Signer {
+    /// PEM certificate of the signer.
+    pub cert: std::path::PathBuf,
+    /// PEM private key matching `cert`.
+    pub key: std::path::PathBuf,
+}
+
+/// SHA-256 fingerprint of a PEM certificate, as lowercase hex.
+pub fn x509_fingerprint(cert: &Path) -> Result<String, SigningError> {
+    let mut c = std::process::Command::new("openssl");
+    c.args(["x509", "-noout", "-fingerprint", "-sha256", "-in"]).arg(cert);
+    let out = run_tool("openssl", &mut c, &[])?;
+    let text = String::from_utf8_lossy(&out);
+    let fp = text.trim().rsplit('=').next().unwrap_or("").replace(':', "").to_ascii_lowercase();
+    if fp.len() != 64 {
+        return Err(SigningError::Tool { tool: "openssl", detail: format!("unexpected fingerprint output: {}", text.trim()) });
+    }
+    Ok(fp)
+}
 
 impl SignerBackend for X509Signer {
     fn kind(&self) -> SignerKind { SignerKind::X509 }
-    fn sign(&self, _record: &AuditRecord) -> Result<SignatureResult, SigningError> {
-        Err(SigningError::X509NotImplemented)
+    fn sign_bytes(&self, payload: &[u8]) -> Result<SignatureResult, SigningError> {
+        let fingerprint = x509_fingerprint(&self.cert)?;
+        let mut c = std::process::Command::new("openssl");
+        c.args(["cms", "-sign", "-binary", "-md", "sha256", "-outform", "DER", "-signer"])
+            .arg(&self.cert).arg("-inkey").arg(&self.key);
+        let sig = run_tool("openssl", &mut c, payload)?;
+        Ok(SignatureResult {
+            algorithm: "x509-cms".into(),
+            signature_hex: hex::encode(sig),
+            key_fingerprint: fingerprint,
+            signed_payload_hash: sha256_hex(payload),
+        })
+    }
+}
+
+/// Verify a detached CMS signature. `ca` is the trust anchor (PEM); the
+/// signer certificate must chain to it. Returns true when valid.
+pub fn verify_x509_bytes(payload: &[u8], sig: &SignatureResult, ca: &Path) -> Result<bool, SigningError> {
+    let raw = hex::decode(&sig.signature_hex).map_err(|e| SigningError::Encoding(e.to_string()))?;
+    let sigfile = TempFile::with(&raw)?;
+    let content = TempFile::with(payload)?;
+    let mut c = std::process::Command::new("openssl");
+    c.args(["cms", "-verify", "-binary", "-inform", "DER", "-purpose", "any", "-in"])
+        .arg(&sigfile.0).arg("-content").arg(&content.0).arg("-CAfile").arg(ca)
+        .args(["-out", "/dev/null"]);
+    match run_tool("openssl", &mut c, &[]) {
+        Ok(_) => Ok(true),
+        Err(SigningError::Tool { .. }) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
 /// JSON-friendly mirror of `SignatureResult` for embedding in the audit record.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SignatureJson {
     pub algorithm: String,
     pub signature_hex: String,
     pub key_fingerprint: String,
     pub signed_payload_hash: String,
+}
+
+impl From<&SignatureJson> for SignatureResult {
+    fn from(s: &SignatureJson) -> Self {
+        Self {
+            algorithm: s.algorithm.clone(),
+            signature_hex: s.signature_hex.clone(),
+            key_fingerprint: s.key_fingerprint.clone(),
+            signed_payload_hash: s.signed_payload_hash.clone(),
+        }
+    }
 }
 
 impl From<&SignatureResult> for SignatureJson {
@@ -191,8 +417,6 @@ impl From<&SignatureResult> for SignatureJson {
     }
 }
 
-// We depend on sha2 directly for the key fingerprint + payload hash.
-// (Cargo.toml has sha2 as a dependency; no extern crate needed in 2021 edition.)
 
 #[cfg(test)]
 mod tests {
@@ -201,8 +425,6 @@ mod tests {
     use scuttle_devices::{Bus, NwipeDevice};
     use scuttle_media::{MediaDescriptor, PurgeMethod};
     use scuttle_methods::zero;
-    use std::sync::Arc;
-    use scuttle_prng::ChaCha20Prng;
 
     fn fake_record() -> AuditRecord {
         let dev = NwipeDevice {
@@ -222,7 +444,6 @@ mod tests {
             overwrite_recommended_after_purge: false,
             rationale: "test".into(),
         };
-        let prng: Arc<dyn scuttle_prng::PrngProvider> = Arc::new(ChaCha20Prng);
         let method = zero();
         let mut r = AuditRecord::new(&dev, &media, &method, "SHA-256",
             vec!["ChaCha20 (CSPRNG)".into()],
@@ -266,18 +487,72 @@ mod tests {
         assert_ne!(sig1.signature_hex, sig2.signature_hex, "signatures must differ for different records");
     }
 
-    #[test]
-    fn openpgp_returns_not_implemented() {
-        let s = OpenPgpSigner;
-        let r = s.sign(&fake_record());
-        assert!(matches!(r, Err(SigningError::OpenPgpNotImplemented)));
+    fn have(tool: &str) -> bool {
+        std::process::Command::new(tool).arg("--version").output().is_ok()
+            || std::process::Command::new(tool).arg("version").output().is_ok()
+    }
+
+    fn scratch() -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("scuttle-signing-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        d
     }
 
     #[test]
-    fn x509_returns_not_implemented() {
-        let s = X509Signer;
-        let r = s.sign(&fake_record());
-        assert!(matches!(r, Err(SigningError::X509NotImplemented)));
+    fn openpgp_sign_and_verify_with_throwaway_key() {
+        if !have("gpg") {
+            eprintln!("gpg not installed; OpenPGP round trip not exercised");
+            return;
+        }
+        let home = scratch();
+        let st = std::process::Command::new("gpg")
+            .args(["--batch", "--no-tty", "--homedir"]).arg(&home)
+            .args(["--passphrase", "", "--quick-gen-key", "scuttle test <test@invalid>", "ed25519", "sign", "1d"])
+            .output().unwrap();
+        assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+        let signer = OpenPgpSigner { key: None, homedir: Some(home.clone()) };
+        let record = fake_record();
+        let sig = signer.sign(&record).unwrap();
+        assert_eq!(sig.algorithm, "openpgp");
+        let payload = record.to_sorted_json().unwrap();
+        let fp = verify_openpgp_bytes(payload.as_bytes(), &sig, Some(&home)).unwrap();
+        assert_eq!(fp.as_deref(), Some(sig.key_fingerprint.as_str()));
+        let bad = verify_openpgp_bytes(b"tampered", &sig, Some(&home)).unwrap();
+        assert!(bad.is_none());
+        let _ = std::process::Command::new("gpgconf").arg("--homedir").arg(&home).args(["--kill", "all"]).output();
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn x509_sign_and_verify_with_self_signed_cert() {
+        if !have("openssl") {
+            eprintln!("openssl not installed; X.509 round trip not exercised");
+            return;
+        }
+        let d = scratch();
+        let (cert, key) = (d.join("c.pem"), d.join("k.pem"));
+        let st = std::process::Command::new("openssl")
+            .args(["req", "-x509", "-newkey", "ed25519", "-nodes", "-days", "1", "-subj", "/CN=scuttle test", "-keyout"])
+            .arg(&key).arg("-out").arg(&cert).output().unwrap();
+        assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+        let signer = X509Signer { cert: cert.clone(), key };
+        let record = fake_record();
+        let sig = signer.sign(&record).unwrap();
+        assert_eq!(sig.key_fingerprint.len(), 64);
+        let payload = record.to_sorted_json().unwrap();
+        assert!(verify_x509_bytes(payload.as_bytes(), &sig, &cert).unwrap());
+        assert!(!verify_x509_bytes(b"tampered", &sig, &cert).unwrap());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn ed25519_bytes_round_trip() {
+        let (signing, verifying) = generate_ed25519_keypair();
+        let s = Ed25519Signer::new(signing).sign_bytes(b"certificate").unwrap();
+        assert!(verify_ed25519_bytes(b"certificate", &s, &verifying).unwrap());
+        assert!(!verify_ed25519_bytes(b"certificatE", &s, &verifying).unwrap());
     }
 
     #[test]
@@ -306,5 +581,23 @@ mod tests {
         let fp = key_fingerprint(&key.verifying_key());
         assert_eq!(fp.len(), 64); // SHA-256 hex
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn keygen_writes_a_usable_pair_and_never_overwrites() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("scuttle-keygen-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&d).unwrap();
+        let seed = d.join("k");
+        let (pub_path, fp) = write_ed25519_keypair(&seed).unwrap();
+        assert_eq!(std::fs::metadata(&seed).unwrap().permissions().mode() & 0o777, 0o600);
+        let sk = load_ed25519_key(&seed).unwrap();
+        let vk = load_ed25519_public(&pub_path).unwrap();
+        assert_eq!(sk.verifying_key(), vk);
+        assert_eq!(fp, key_fingerprint(&vk));
+        let sig = Ed25519Signer::new(sk).sign_bytes(b"payload").unwrap();
+        assert!(verify_ed25519_bytes(b"payload", &sig, &vk).unwrap());
+        assert!(write_ed25519_keypair(&seed).is_err(), "existing key must not be overwritten");
+        std::fs::remove_dir_all(&d).ok();
     }
 }

@@ -4,13 +4,9 @@
 //! block devices via `smartctl --json --all <device>`. The JSON output is
 //! parsed into a strongly-typed `SmartData` struct.
 //!
-//! Per `docs/MANIFEST.md` §5 Layer 1, SMART health and wear level feed:
-//!   * Layer 11 (Reporting) graphs
-//!   * Layer 17 (Research Mode) wear statistics
-//!   * Layer 7 (Audit) certificate SMART delta (health before/after)
-//!
-//! v0.7 scope: read SMART data; populate `NwipeDevice.smart_health_ok` and
-//! `NwipeDevice.wear_level_pct` from the parsed result.
+//! The parsed health and wear level fill `NwipeDevice.smart_health_ok` and
+//! `NwipeDevice.wear_level_pct` during the capability probe, and are shown
+//! by `scuttle smart` and the JSON API `smart` command.
 
 use std::path::Path;
 use std::process::Command;
@@ -180,6 +176,22 @@ impl SmartData {
                 stderr: String::from_utf8_lossy(&output.stderr).to_string(),
             });
         }
+        // Bits 0 (command line did not parse) and 1 (device open failed)
+        // mean there is no SMART data at all; the higher bits report drive
+        // conditions and come with valid data.
+        let code = output.status.code().unwrap_or(-1);
+        if code < 0 || code & 0x3 != 0 {
+            let v: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+            let msgs: Vec<String> = v["smartctl"]["messages"].as_array().map(|a| {
+                a.iter().filter_map(|m| m["string"].as_str().map(str::to_string)).collect()
+            }).unwrap_or_default();
+            let detail = if msgs.is_empty() {
+                String::from_utf8_lossy(&output.stderr).trim().to_string()
+            } else {
+                msgs.join("; ")
+            };
+            return Err(SmartError::ToolFailed { code, stderr: detail });
+        }
         let data: SmartData = serde_json::from_slice(&output.stdout)?;
         Ok(data)
     }
@@ -344,8 +356,8 @@ mod tests {
 
     #[test]
     fn read_returns_error_without_smartctl() {
-        // If smartctl is not installed, returns ToolNotFound.
-        // If it IS installed, /dev/null has no SMART data — returns Parse error.
+        // Without smartctl: ToolNotFound. With it: /dev/null cannot be
+        // opened as a drive, so smartctl sets exit bit 1 and read() fails.
         let r = SmartData::read(Path::new("/dev/null"));
         assert!(r.is_err());
     }

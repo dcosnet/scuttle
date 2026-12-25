@@ -3,10 +3,15 @@ name = "scuttle-prng"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 description = "Layer 4 - PRNG provider framework for scuttle"
 
+[features]
+# Register FIPS-eligible providers only (AES-256-CTR, SHAKE128/256).
+fips = []
+
 [dependencies]
-scuttle-hash = { workspace = true }
 chacha20.workspace = true
 cipher.workspace = true
 aes.workspace = true

@@ -3,6 +3,8 @@ name = "scuttle-policy"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 description = "Layer 4 - Policy engine for scuttle (media descriptor + operator intent → wipe plan)"
 
 [dependencies]
@@ -10,8 +12,6 @@ scuttle-devices = { workspace = true }
 scuttle-media = { workspace = true }
 scuttle-methods = { workspace = true }
 scuttle-prng = { workspace = true }
-scuttle-profiles = { workspace = true }
-scuttle-firmware = { workspace = true }
 thiserror.workspace = true
 log.workspace = true
 

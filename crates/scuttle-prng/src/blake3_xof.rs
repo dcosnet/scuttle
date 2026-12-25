@@ -18,7 +18,7 @@ pub struct Blake3XofPrng;
 impl PrngProvider for Blake3XofPrng {
     fn name(&self) -> &'static str { "BLAKE3-XOF (CSPRNG)" }
     fn capabilities(&self) -> &'static [&'static str] {
-        &[caps::CSPRNG, caps::XOF, caps::FIPS_ELIGIBLE]
+        &[caps::CSPRNG, caps::XOF]
     }
     fn min_seed_bytes(&self) -> usize { 32 }
     fn state_size(&self) -> usize { 64 }

@@ -3,15 +3,13 @@
 //! Bind together everything the framework did into a single, tamper-evident,
 //! optionally-signed record. See `docs/MANIFEST.md` §5 Layer 7.
 //!
-//! v0.1 scope:
 //!   * Build the `AuditRecord` data structure.
-//!   * Serialize to canonical JSON (sorted keys, deterministic field order).
+//!   * Serialize to sorted-key JSON (sorted keys, deterministic field order).
 //!   * Bind: job UUID, timestamps, device identity, method, PRNG(s) +
 //!     seed digest, hash algorithm, per-pass results, final verification
 //!     result, performance metrics.
-//!
-//! Deferred to v0.5: XML/CSV/PDF/HTML/YAML exporters, Merkle tree,
-//! Ed25519 / OpenPGP / X.509 signing.
+//!   * Merkle tree and XML/CSV/HTML/YAML exporters (below); PDF in
+//!     scuttle-pdf; Ed25519 / OpenPGP / X.509 signing in scuttle-signing.
 
 use chrono::Utc;
 use serde::Serialize;
@@ -159,6 +157,7 @@ impl From<&MediaDescriptor> for MediaJson {
             scuttle_media::PurgeMethod::NvmeSanitizeOverwrite => "nvme_sanitize_overwrite",
             scuttle_media::PurgeMethod::ScsiSanitize => "scsi_sanitize",
             scuttle_media::PurgeMethod::PmemCryptoErase => "pmem_crypto_erase",
+            scuttle_media::PurgeMethod::MmcSanitize => "mmc_sanitize",
         };
         Self {
             media_class: m.media_class.clone(),
@@ -223,7 +222,7 @@ impl AuditRecord {
             timestamp_utc: Utc::now().to_rfc3339(),
             operator_id: std::env::var("USER").unwrap_or_else(|_| "unknown".into()),
             machine_hostname: hostname,
-            machine_chassis_serial: String::new(),  // v0.8 enterprise
+            machine_chassis_serial: chassis_serial(),
             device: device.into(),
             media: media.into(),
             method_label: method.label.into(),
@@ -242,19 +241,37 @@ impl AuditRecord {
         }
     }
 
-    /// Serialize to canonical JSON. We use `serde_json` with sorted keys to
-    /// guarantee determinism (per manifest §7 "canonical, deterministic").
-    pub fn to_canonical_json(&self) -> Result<String, AuditError> {
+    /// Serialize to sorted-key JSON. We use `serde_json` with sorted keys to
+    /// guarantee determinism (per manifest §7 "sorted keys, deterministic").
+    pub fn to_sorted_json(&self) -> Result<String, AuditError> {
         // serde_json with BTreeMap preserves key order alphabetically.
         // Serialize into a Value first, then re-serialize with sorted keys.
         let v = serde_json::to_value(self)?;
-        let canonical = canonicalize(v);
-        Ok(serde_json::to_string_pretty(&canonical)?)
+        let sorted = sort_keys(v);
+        Ok(serde_json::to_string_pretty(&sorted)?)
     }
 }
 
-/// Recursively sort all object keys for canonical JSON output.
-fn canonicalize(v: serde_json::Value) -> serde_json::Value {
+/// Recursively sort all object keys for sorted-key JSON output.
+/// The machine's chassis serial from DMI (needs root on most systems), with
+/// the product serial as fallback. Empty when neither is readable or set.
+fn chassis_serial() -> String {
+    for f in ["/sys/class/dmi/id/chassis_serial", "/sys/class/dmi/id/product_serial"] {
+        if let Ok(s) = std::fs::read_to_string(f) {
+            let s = s.trim();
+            let placeholder = s.is_empty()
+                || s.eq_ignore_ascii_case("default string")
+                || s.eq_ignore_ascii_case("to be filled by o.e.m.")
+                || s.chars().all(|c| c == '0' || c == ' ');
+            if !placeholder {
+                return s.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn sort_keys(v: serde_json::Value) -> serde_json::Value {
     use serde_json::{Map, Value};
     match v {
         Value::Object(m) => {
@@ -263,11 +280,11 @@ fn canonicalize(v: serde_json::Value) -> serde_json::Value {
             keys.sort();
             for k in keys {
                 let inner = m.get(&k).cloned().unwrap_or(Value::Null);
-                sorted.insert(k, canonicalize(inner));
+                sorted.insert(k, sort_keys(inner));
             }
             Value::Object(sorted)
         }
-        Value::Array(a) => Value::Array(a.into_iter().map(canonicalize).collect()),
+        Value::Array(a) => Value::Array(a.into_iter().map(sort_keys).collect()),
         other => other,
     }
 }
@@ -283,13 +300,13 @@ pub fn seed_digest_sha256(seed: &[u8]) -> String {
 // We use sha2 directly here to avoid pulling in scuttle-hash (Layer 5). The
 // audit layer is allowed to depend on hash, but the manifest's strict layering
 // allows direct use of cryptographic primitives below Layer 7's deps list
-// (see manifest §5 Layer 7 dependencies). Either is acceptable for v0.1.
+// (see manifest §5 Layer 7 dependencies).
 mod sha2 {
     pub use ::sha2::*;
 }
 
 // ===========================================================================
-// v0.5: Merkle tree + exporters (XML, CSV, HTML, YAML)
+// Merkle tree + exporters (XML, CSV, HTML, YAML)
 // ===========================================================================
 
 /// A Merkle tree over per-block hashes of the wiped device.
@@ -595,7 +612,7 @@ impl ComplianceReport {
         notes.push(format!("NIST SP 800-88 Rev. 1 class: {}", nist_class));
         notes.push(format!("Method: {}", record.method_label));
         if nist_class == "Purge" {
-            notes.push("Purge requires firmware-level erase (ATA SE / NVMe Sanitize). Layer 9 firmware erase is implemented in v0.6.".into());
+            notes.push("Purge requires a firmware-level erase (ATA Secure Erase, NVMe/SCSI Sanitize, eMMC Sanitize or PMEM crypto erase); see the firmware erase note in this record.".into());
         }
         notes.push(format!("Verification: {}", if verification_passed { "passed" } else { "not performed or failed" }));
         Self {
@@ -624,8 +641,6 @@ mod v05_tests {
     use scuttle_devices::{Bus, NwipeDevice};
     use scuttle_media::{MediaDescriptor, PurgeMethod};
     use scuttle_methods::zero;
-    use std::sync::Arc;
-    use scuttle_prng::ChaCha20Prng;
 
     fn fake_record() -> AuditRecord {
         let dev = NwipeDevice {
@@ -645,7 +660,6 @@ mod v05_tests {
             overwrite_recommended_after_purge: false,
             rationale: "test".into(),
         };
-        let prng: Arc<dyn scuttle_prng::PrngProvider> = Arc::new(ChaCha20Prng);
         let method = zero();
         let mut r = AuditRecord::new(&dev, &media, &method, "SHA-256",
             vec!["ChaCha20 (CSPRNG)".into()],

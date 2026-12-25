@@ -3,6 +3,8 @@ name = "scuttle-scheduler"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 description = "Layer 10 - Job scheduler (sequential, parallel, priority, groups)"
 
 [dependencies]

@@ -4,7 +4,7 @@
 //! matches what the wipe engine claims it wrote. See `docs/MANIFEST.md`
 //! §5 Layer 6.
 //!
-//! v0.5 scope (this release):
+//! Scope:
 //!   * Static-pattern verification — re-read every sector and compare.
 //!   * PRNG-stream verification — re-derive the stream and compare.
 //!   * Whole-device hash — SHA-256/512, BLAKE3 over the entire device.
@@ -14,8 +14,11 @@
 //!   * Failure mapping — LBA range tracking for mismatches.
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use thiserror::Error;
+
+pub mod pass;
+pub use pass::{Fill, IoCtl, IoOrder, PassStats};
 
 use scuttle_hash::HashProvider;
 use scuttle_prng::PrngProvider;
@@ -30,6 +33,8 @@ pub enum VerifyError {
     Prng(String),
     #[error("verification failed: {count} sector mismatch(es)")]
     SectorMismatches { count: u64 },
+    #[error("cancelled after {bytes_done} bytes")]
+    Cancelled { bytes_done: u64 },
 }
 
 /// Verification level.
@@ -112,50 +117,24 @@ impl VerifyResult {
 // can keep working via these helpers. The struct field is now `u8` for
 // clean serde.
 
+/// I/O controls for a plain forward pass with no cancel flag or progress.
+fn plain_ctl(io_block: usize) -> pass::IoCtl<'static> {
+    pass::IoCtl { io_block, ..Default::default() }
+}
+
 /// Verify that a device file contains `pattern` repeated across its entire
-/// extent, sector by sector. `pattern` is the byte pattern (1..N bytes); it is
-/// repeated to fill the I/O buffer and compared.
+/// extent. Returns `SectorMismatches` if any block differs.
 pub fn verify_static_pattern(
     f: &mut File,
     size_bytes: u64,
     pattern: &[u8],
     io_block: usize,
 ) -> Result<VerifyResult, VerifyError> {
-    assert!(!pattern.is_empty(), "pattern must be non-empty");
-    f.seek(SeekFrom::Start(0))?;
-    let mut buf = vec![0u8; io_block];
-    let mut expected = vec![0u8; io_block];
-    for (i, b) in expected.iter_mut().enumerate() {
-        *b = pattern[i % pattern.len()];
-    }
-    let mut remaining = size_bytes as usize;
-    let mut offset: u64 = 0;
-    let mut mismatches: u64 = 0;
-    while remaining > 0 {
-        let n = buf.len().min(remaining);
-        f.read_exact(&mut buf[..n])?;
-        if buf[..n] != expected[..n] {
-            let first = buf[..n].iter().zip(expected[..n].iter())
-                .position(|(a, b)| a != b).unwrap_or(0);
-            log::warn!(
-                "verify_static_pattern: mismatch at offset {} (expected {:#x}, got {:#x})",
-                offset + first as u64,
-                expected[first], buf[first],
-            );
-            mismatches += 1;
-        }
-        offset += n as u64;
-        remaining -= n;
-    }
-    if mismatches == 0 {
-        Ok(VerifyResult { level: 1, pass: -1, ok: true,
-                          failed_ranges_count: 0, hash_hex: None, failed_ranges: Vec::new(), stats: None })
-    } else {
-        Err(VerifyError::SectorMismatches { count: mismatches })
-    }
+    let r = pass::verify_pass(f, size_bytes, &pass::Fill::Pattern(pattern), &plain_ctl(io_block), None, false)?;
+    finish_compat(r)
 }
 
-/// Compute a hash over the entire device (or first `size_bytes` of it).
+/// Compute a hash over the first `size_bytes` of the device.
 /// Used as a "final-pass whole-device hash" binding into the audit record.
 pub fn whole_device_hash(
     f: &mut File,
@@ -163,24 +142,11 @@ pub fn whole_device_hash(
     hash: &dyn HashProvider,
     io_block: usize,
 ) -> Result<String, VerifyError> {
-    f.seek(SeekFrom::Start(0))?;
-    let mut state = hash.new_state();
-    let mut buf = vec![0u8; io_block];
-    let mut remaining = size_bytes as usize;
-    while remaining > 0 {
-        let n = buf.len().min(remaining);
-        f.read_exact(&mut buf[..n])?;
-        state.update(&buf[..n]);
-        remaining -= n;
-    }
-    let mut out = vec![0u8; hash.output_bytes()];
-    Box::new(state).finalize_into(&mut out)?;
-    Ok(hex::encode(out))
+    pass::hash_pass(f, size_bytes, hash, &plain_ctl(io_block))
 }
 
-/// Verify that a device contains the output of a PRNG stream that was seeded
-/// with `seed`. We re-init the PRNG from `seed`, regenerate the same stream,
-/// and compare byte-for-byte. This is the random-pass verification path.
+/// Verify that a device contains the PRNG stream seeded with `seed`
+/// (re-derived and compared block by block).
 pub fn verify_prng_stream(
     f: &mut File,
     size_bytes: u64,
@@ -188,55 +154,30 @@ pub fn verify_prng_stream(
     seed: &[u8],
     io_block: usize,
 ) -> Result<VerifyResult, VerifyError> {
-    f.seek(SeekFrom::Start(0))?;
-    let mut state = prng.init(seed).map_err(|e| VerifyError::Prng(e.to_string()))?;
-    let mut buf = vec![0u8; io_block];
-    let mut gen = vec![0u8; io_block];
-    let mut remaining = size_bytes as usize;
-    let mut mismatches: u64 = 0;
-    while remaining > 0 {
-        let n = buf.len().min(remaining);
-        f.read_exact(&mut buf[..n])?;
-        state.generate(&mut gen[..n]).map_err(|e| VerifyError::Prng(e.to_string()))?;
-        if buf[..n] != gen[..n] {
-            mismatches += 1;
-            log::warn!("verify_prng_stream: mismatch in block starting at offset {}",
-                       size_bytes as u64 - remaining as u64);
-        }
-        remaining -= n;
-    }
-    if mismatches == 0 {
-        Ok(VerifyResult { level: 1, pass: -1, ok: true,
-                          failed_ranges_count: 0, hash_hex: None, failed_ranges: Vec::new(), stats: None })
+    let r = pass::verify_pass(f, size_bytes, &pass::Fill::Prng { prng, seed }, &plain_ctl(io_block), None, false)?;
+    finish_compat(r)
+}
+
+fn finish_compat(mut r: VerifyResult) -> Result<VerifyResult, VerifyError> {
+    if r.ok {
+        r.level = 1;
+        Ok(r)
     } else {
-        Err(VerifyError::SectorMismatches { count: mismatches })
+        for fr in &r.failed_ranges {
+            log::warn!("verify: mismatch in LBA {}..{}", fr.start_lba, fr.end_lba);
+        }
+        Err(VerifyError::SectorMismatches { count: r.failed_ranges_count })
     }
 }
 
-/// Convenience: write `pattern` (repeated) to `f` for `size_bytes` bytes.
-/// Used by the wipe engine to perform a Zero / One / static-pattern pass.
+/// Write `pattern` (repeated) over the first `size_bytes` of `f`.
 pub fn write_static_pattern(
     f: &mut File,
     size_bytes: u64,
     pattern: &[u8],
     io_block: usize,
 ) -> Result<u64, VerifyError> {
-    assert!(!pattern.is_empty());
-    f.seek(SeekFrom::Start(0))?;
-    let mut buf = vec![0u8; io_block];
-    for (i, b) in buf.iter_mut().enumerate() {
-        *b = pattern[i % pattern.len()];
-    }
-    let mut remaining = size_bytes as usize;
-    let mut written: u64 = 0;
-    while remaining > 0 {
-        let n = buf.len().min(remaining);
-        f.write_all(&buf[..n])?;
-        remaining -= n;
-        written += n as u64;
-    }
-    f.sync_data()?;
-    Ok(written)
+    Ok(pass::write_pass(f, size_bytes, &pass::Fill::Pattern(pattern), &plain_ctl(io_block))?.bytes)
 }
 
 /// Write `size_bytes` of PRNG output to `f`, starting at offset 0.
@@ -247,24 +188,11 @@ pub fn write_prng_stream(
     seed: &[u8],
     io_block: usize,
 ) -> Result<u64, VerifyError> {
-    f.seek(SeekFrom::Start(0))?;
-    let mut state = prng.init(seed).map_err(|e| VerifyError::Prng(e.to_string()))?;
-    let mut buf = vec![0u8; io_block];
-    let mut remaining = size_bytes as usize;
-    let mut written: u64 = 0;
-    while remaining > 0 {
-        let n = buf.len().min(remaining);
-        state.generate(&mut buf[..n]).map_err(|e| VerifyError::Prng(e.to_string()))?;
-        f.write_all(&buf[..n])?;
-        remaining -= n;
-        written += n as u64;
-    }
-    f.sync_data()?;
-    Ok(written)
+    Ok(pass::write_pass(f, size_bytes, &pass::Fill::Prng { prng, seed }, &plain_ctl(io_block))?.bytes)
 }
 
 // ===========================================================================
-// v0.5: Spot verification, block verification, statistical verification
+// Spot verification, block verification, statistical verification
 // ===========================================================================
 
 /// Spot verification: read N% of sectors at pseudorandom offsets and compare
@@ -372,62 +300,43 @@ pub fn compute_statistics(
     let mut byte_counts = [0u64; 256];
     let mut buf = vec![0u8; io_block];
     let mut remaining = size_bytes as usize;
-    let mut total: u64 = 0;
     while remaining > 0 {
         let n = buf.len().min(remaining);
         f.read_exact(&mut buf[..n])?;
         for &b in &buf[..n] { byte_counts[b as usize] += 1; }
         remaining -= n;
-        total += n as u64;
     }
-    if total == 0 { return Ok(StatisticalResult::default()); }
-    let mut entropy = 0.0f64;
-    for &c in &byte_counts {
-        if c > 0 {
-            let p = c as f64 / total as f64;
-            entropy -= p * p.log2();
-        }
-    }
-    let expected = total as f64 / 256.0;
-    let mut chi_sq = 0.0f64;
-    for &c in &byte_counts {
-        let diff = c as f64 - expected;
-        chi_sq += diff * diff / expected;
-    }
-    let df = 255.0f64;
-    let z = ((chi_sq / df).cbrt() - (1.0 - 2.0 / (9.0 * df))) / (2.0 / (9.0 * df)).sqrt();
-    let p_value = 0.5 * (1.0 - erf_approx(z.abs()));
-    let mut max_dev = 0.0f64;
-    for &c in &byte_counts {
-        let freq = c as f64 / total as f64;
-        let dev = (freq - 1.0 / 256.0).abs();
-        if dev > max_dev { max_dev = dev; }
-    }
-    Ok(StatisticalResult {
-        shannon_entropy: entropy,
-        chi_square: chi_sq,
-        chi_square_p_value: p_value,
-        byte_freq_max_dev: max_dev,
-        byte_count: total,
-    })
+    Ok(pass::statistics_from_counts(&byte_counts))
 }
 
-/// Abramowitz & Stegun 7.1.26 error function approximation.
-fn erf_approx(x: f64) -> f64 {
+/// Abramowitz & Stegun 7.1.26 error function approximation (x >= 0,
+/// absolute error < 1.5e-7).
+pub(crate) fn erf_approx(x: f64) -> f64 {
     let t = 1.0 / (1.0 + 0.3275911 * x);
-    let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * (-x * x).exp();
-    y
+    1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * (-x * x).exp()
 }
+
+/// Upper-tail p-value of a chi-square statistic with `df` degrees of
+/// freedom, via the Wilson–Hilferty normal approximation.
+pub(crate) fn chi_square_p_value(chi_square: f64, df: f64) -> f64 {
+    let z = ((chi_square / df).cbrt() - (1.0 - 2.0 / (9.0 * df))) / (2.0 / (9.0 * df)).sqrt();
+    let tail = 0.5 * (1.0 - erf_approx(z.abs() / std::f64::consts::SQRT_2)); // P(Z > |z|)
+    if z >= 0.0 { tail } else { 1.0 - tail }
+}
+
+/// Smallest chi-square p-value accepted for random data. Genuine random
+/// data falls below it in 0.1% of runs; patterned data scores ~0.
+pub const MIN_P_VALUE: f64 = 0.001;
 
 /// Full statistical verification: read the whole device, compute statistics.
-/// `ok` is true iff Shannon entropy ≥ 7.99 and chi-square p-value ≥ 0.01.
+/// `ok` is true iff Shannon entropy ≥ 7.99 and chi-square p-value ≥ MIN_P_VALUE.
 pub fn verify_statistical(
     f: &mut File,
     size_bytes: u64,
     io_block: usize,
 ) -> Result<VerifyResult, VerifyError> {
     let stats = compute_statistics(f, size_bytes, io_block)?;
-    let ok = stats.shannon_entropy >= 7.99 && stats.chi_square_p_value >= 0.01;
+    let ok = stats.shannon_entropy >= 7.99 && stats.chi_square_p_value >= MIN_P_VALUE;
     Ok(VerifyResult {
         level: 5, pass: -1, ok,
         failed_ranges_count: if ok { 0 } else { 1 },
@@ -481,8 +390,17 @@ mod v05_tests {
         let mut f = File::open(&path).unwrap();
         let s = compute_statistics(&mut f, 64 * 1024, 4096).unwrap();
         assert!(s.shannon_entropy > 7.99, "entropy={} expected >7.99", s.shannon_entropy);
-        assert!(s.chi_square_p_value > 0.01, "p-value={} expected >0.01", s.chi_square_p_value);
+        assert!(s.chi_square_p_value > MIN_P_VALUE, "p-value={} expected >{MIN_P_VALUE}", s.chi_square_p_value);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn chi_square_p_value_matches_known_points() {
+        // df=255: median ~254.3, 95th percentile ~293.2, 99th ~310.5.
+        assert!((chi_square_p_value(254.33, 255.0) - 0.5).abs() < 0.01);
+        assert!((chi_square_p_value(293.25, 255.0) - 0.05).abs() < 0.005);
+        assert!((chi_square_p_value(310.46, 255.0) - 0.01).abs() < 0.002);
+        assert!(chi_square_p_value(200.0, 255.0) > 0.99);
     }
 
     #[test]

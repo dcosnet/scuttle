@@ -43,6 +43,10 @@ pub trait HashProvider: Send + Sync + 'static {
     fn is_xof(&self) -> bool {
         false
     }
+    /// Approved for FIPS 140 use (SHA-2 family).
+    fn fips_eligible(&self) -> bool {
+        false
+    }
     fn new_state(&self) -> Box<dyn HashState>;
 
     /// KAT self-test. Runs at startup (Layer 15) and on demand.
@@ -58,6 +62,7 @@ pub struct Sha256;
 
 impl HashProvider for Sha256 {
     fn name(&self) -> &'static str { "SHA-256" }
+    fn fips_eligible(&self) -> bool { true }
     fn output_bytes(&self) -> usize { 32 }
     fn new_state(&self) -> Box<dyn HashState> {
         Box::new(Sha256State {
@@ -107,6 +112,7 @@ pub struct Sha512;
 
 impl HashProvider for Sha512 {
     fn name(&self) -> &'static str { "SHA-512" }
+    fn fips_eligible(&self) -> bool { true }
     fn output_bytes(&self) -> usize { 64 }
     fn new_state(&self) -> Box<dyn HashState> {
         Box::new(Sha512State { inner: sha2::Sha512::new() })
@@ -244,6 +250,10 @@ impl Default for HashRegistry {
             Box::new(Blake2b),
             Box::new(Blake3),
         ] {
+            // A FIPS build (feature "fips") registers the SHA-2 family only.
+            if cfg!(feature = "fips") && !p.fips_eligible() {
+                continue;
+            }
             r.register(p).expect("default hash providers must self-test");
         }
         r
@@ -277,7 +287,8 @@ mod tests {
     #[test]
     fn all_default_providers_self_test() {
         let r = HashRegistry::default();
-        assert_eq!(r.list().len(), 4, "expected 4 default hash providers");
+        let expected = if cfg!(feature = "fips") { 2 } else { 4 };
+        assert_eq!(r.list().len(), expected, "default hash providers");
     }
 
     #[test]

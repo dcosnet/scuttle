@@ -18,8 +18,13 @@ TPM-bound crypto erase, and cryptographically signed audit certificates.
 Scuttle securely erases storage media using one of ten wipe methods, eleven
 modern profiles, or a policy engine that selects the method based on device
 type. After wiping, scuttle produces an audit certificate in one of six
-formats (JSON, PDF, XML, CSV, HTML, YAML) with optional Ed25519 digital
-signatures.
+formats (JSON, PDF, XML, CSV, HTML, YAML) with optional Ed25519, OpenPGP
+or X.509 signatures.
+
+A wipe stops cleanly on Ctrl-C (or SIGTERM/SIGHUP): the current block
+finishes, the certificate records the run as `aborted` with the bytes
+written so far, and scuttle exits with status 130. A second Ctrl-C exits at
+once.
 
 ## Key features
 
@@ -37,43 +42,59 @@ signatures.
 - **Firmware erase**: ATA Secure Erase (standard + Enhanced), NVMe Sanitize
   (Block/Crypto/Overwrite) with status polling, NVMe Format NVM, SCSI
   Sanitize, SCSI Format Unit, TRIM (BLKDISCARD), FITRIM, HPA/DCO detect
-  and disable.
+  and disable, PMEM crypto erase (ndctl), eMMC sanitize (mmc-utils). Each
+  device is probed for what it supports (frozen/locked ATA security, NVMe
+  SANICAP/OACS, SCSI SANITIZE) before a profile relies on it.
+- **I/O control**: forward, reverse or scattered block order, O_DIRECT,
+  periodic fdatasync, retries and bad-block skipping with failed LBA ranges
+  in the certificate, host-managed zoned (SMR/ZNS) zone resets.
 - **Free-space-only mode**: fills filesystem free space with temp files
-  containing the wipe pattern, then deletes them. User data is untouched.
+  containing the wipe pattern, reads them back to verify, then deletes
+  them. User data is untouched.
 - **SMART data**: reads health, temperature, wear-level, error count, and
   NVMe health log via `smartctl --json`.
-- **TPM erasing**: seals AES keys to TPM PCRs, then erases the key to make
-  encrypted data permanently unrecoverable.
-- **Verification**: static-pattern verify, PRNG-stream verify, whole-device
-  hash, spot verification (N% of blocks), block verification, statistical
-  verification (Shannon entropy, chi-square, byte frequency).
-- **Audit certificates**: JSON (canonical, deterministic), PDF (A4
-  single-page), XML, CSV, HTML (self-contained), YAML. Optional Ed25519
-  signing with key fingerprint binding.
+- **TPM erasing**: seals a random volume key in the TPM (optionally bound
+  to PCRs) for use as a LUKS key; evicting it later makes the encrypted
+  volume unrecoverable.
+- **Verification**: none, final pass, every pass, spot (5% of blocks),
+  or full statistical (Shannon entropy, chi-square, byte frequency). The
+  final verify also hashes the whole device into the certificate. A
+  mismatch marks the wipe as failed.
+- **Audit certificates**: JSON (sorted keys, deterministic), PDF (A4
+  single-page, optional host tag and duplex blank page), XML, CSV, HTML
+  (self-contained), YAML. Signing with Ed25519 (built in), OpenPGP (gpg)
+  or X.509 CMS (openssl), and `scuttle verify-sig` to check a signature.
 - **Merkle tree**: SHA-256 Merkle tree over per-block hashes for
   third-party verifiability.
 - **Job scheduler**: sequential, parallel (thread pool), priority, and
   groups modes for multi-device wipes.
 - **Batch mode**: YAML or JSON spec file for automated multi-device wipes.
-- **JSON API**: Unix-domain-socket server for programmatic control.
-- **TUI**: interactive terminal UI with device list, detail pane, and
-  command palette.
+- **JSON API**: Unix-domain-socket server (mode 0600) for programmatic
+  control, including starting, polling and cancelling a wipe.
+- **TUI**: interactive terminal UI with device list, detail pane, live
+  progress and command palette. Ctrl-C cancels a running wipe, otherwise
+  quits.
 - **Security hardening**: secure memory (zeroize on drop), constant-time
   comparison (subtle), startup KAT self-tests, continuous RNG health
-  checks (NIST SP 800-90B), FIPS mode flag.
-- **Legacy compatibility**: accepts all legacy nwipe CLI flags with
-  deprecation warnings. Invoking via a `nwipe` symlink enables legacy
-  compatibility mode automatically.
+  checks (NIST SP 800-90B), and a FIPS build (`--features fips`) that
+  offers only AES-256-CTR, SHAKE128/256, SHA-256 and SHA-512.
+- **Legacy compatibility**: accepts the nwipe CLI flags (`--sync`,
+  `--directio`, `--prng-benchmark`, `--pdftag`, `--autopoweroff`,
+  `--exclude`, `--nousb`, `--nosignals` and the rest) with their nwipe
+  meaning. Invoking via a `nwipe` symlink enables legacy compatibility mode
+  automatically.
 - **SBOM**: CycloneDX 1.4 Software Bill of Materials generation.
 
 ## Build
 
 ```bash
 cargo build --workspace --release
+# FIPS build: FIPS-eligible PRNGs and hashes only
+cargo build --workspace --release --features scuttle-cli/fips
 ```
 
-The binary is at `target/release/scuttle`. For legacy compatibility, create
-a symlink: `ln -s scuttle target/release/nwipe`.
+Rust 1.88 or newer. The binary is at `target/release/scuttle`. For legacy
+compatibility, create a symlink: `ln -s scuttle target/release/nwipe`.
 
 ## Quick start
 
@@ -120,8 +141,8 @@ scuttle/
 │   ├── scuttle-freespace/   Free-space-only file-fill wipe
 │   ├── scuttle-policy/      Policy engine (media class → wipe plan)
 │   ├── scuttle-benchmark/   PRNG and hash throughput benchmarks
-│   ├── scuttle-firmware/    ATA SE, NVMe Sanitize, SCSI, TRIM, HPA/DCO
-│   ├── scuttle-signing/     Ed25519 audit record signing
+│   ├── scuttle-firmware/    ATA SE, NVMe Sanitize, SCSI, TRIM, HPA/DCO, PMEM, eMMC
+│   ├── scuttle-signing/     Ed25519, OpenPGP and X.509 signing
 │   ├── scuttle-smart/       SMART data via smartctl
 │   ├── scuttle-tpm/         TPM 2.0 key seal/erase
 │   ├── scuttle-scheduler/   Sequential, parallel, priority, groups

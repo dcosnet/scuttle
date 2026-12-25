@@ -1,37 +1,34 @@
-//! TPM 2.0 erasing — seal/erase keys via `tpm2-tss` tools.
+//! TPM 2.0 key erasing via the `tpm2-tools` programs.
 //!
-//! Per the user's request (v0.7), scuttle adds TPM-bound erasing as a
-//! sanitization method. The workflow is:
+//! The workflow is a crypto erase for volumes that are encrypted with a key
+//! held in the TPM:
 //!
-//!   1. **Seal**: create a TPM-sealed AES key bound to specific PCRs. The
-//!      key material never leaves the TPM in plaintext.
-//!   2. **Wipe**: use the sealed key to encrypt the target device (AES-XTS).
-//!      The ciphertext is what's written to the device.
-//!   3. **Erase**: delete the TPM key object. The ciphertext becomes
-//!      permanently unrecoverable — even with the physical device, the key
-//!      is gone from the TPM's non-volatile storage.
+//!   1. **Seal**: generate a random 64-byte volume key and seal it in the
+//!      TPM under a persistent handle, optionally bound to PCR values
+//!      (`seal_key`). The key is never written to disk.
+//!   2. **Use**: unseal the key (`unseal_key`) and use it as the volume key,
+//!      for example `scuttle tpm unseal --handle H | cryptsetup luksFormat
+//!      --key-file=- /dev/sdX`.
+//!   3. **Erase**: evict the persistent handle (`erase_key`). The TPM no
+//!      longer holds the key, so the volume is unrecoverable unless another
+//!      keyslot or a key backup exists.
 //!
-//! This is the strongest sanitization method for SEDs (Self-Encrypting
-//! Drives) and NVMe drives with crypto-sanitize support: the data encryption
-//! key is TPM-bound, and erasing the TPM key is equivalent to crypto-erasing
-//! the drive, but the key is protected against physical extraction (unlike a
-//! key stored on the drive's own firmware).
-//!
-//! v0.7 scope: shell out to `tpm2-tss` tools (`tpm2_createprimary`,
-//! `tpm2_create`, `tpm2_evictcontrol`, `tpm2_pcrread`). The tools are
-//! detected at runtime; if absent, returns `TpmError::ToolNotFound`.
-//!
-//! Deferred to v2.0: direct tpm2-tss library binding (no shell-out).
+//! The programs (`tpm2_createprimary`, `tpm2_createpolicy`, `tpm2_create`,
+//! `tpm2_load`, `tpm2_evictcontrol`, `tpm2_unseal`, `tpm2_getcap`,
+//! `tpm2_pcrread`) are looked up in PATH at run time; a missing one gives
+//! `TpmError::ToolNotFound`. The TPM is reached through the tools' default
+//! TCTI, or the one named in `TPM2TOOLS_TCTI`.
 
-use std::path::Path;
-use std::process::Command;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum TpmError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("tpm2 tool '{0}' not found in PATH; install tpm2-tss / tpm2-tools")]
+    #[error("tpm2 tool '{0}' not found in PATH; install tpm2-tools")]
     ToolNotFound(String),
     #[error("tpm2 tool '{tool}' exited with code {code}: {stderr}")]
     ToolFailed { tool: String, code: i32, stderr: String },
@@ -39,14 +36,14 @@ pub enum TpmError {
     TpmNotPresent,
     #[error("TPM key operation failed: {0}")]
     KeyOperationFailed(String),
-    #[error("JSON parse error: {0}")]
-    Parse(#[from] serde_json::Error),
+    #[error("invalid argument: {0}")]
+    Invalid(String),
 }
 
 /// Result of a TPM operation.
 #[derive(Debug, Clone)]
 pub struct TpmResult {
-    pub operation: String,      // "seal", "erase", "pcr_read", "nv_read"
+    pub operation: String,      // "erase"
     pub success: bool,
     pub tool: String,
     pub stdout: String,
@@ -61,228 +58,280 @@ pub struct PcrInfo {
     pub pcrs: Vec<(u32, String)>, // (index, hex value)
 }
 
+/// A key sealed by `seal_key`.
+#[derive(Debug, Clone)]
+pub struct SealedKey {
+    /// Persistent handle, e.g. "0x81010001".
+    pub handle: String,
+    /// PCR selection the key is bound to ("sha256:0,7"), empty if none.
+    pub pcr_selection: String,
+}
+
+/// Length of the volume key `seal_key` generates.
+pub const KEY_BYTES: usize = 64;
+
+/// First persistent handle `seal_key` picks from when none is given (the
+/// owner-hierarchy range of the TCG handle registry).
+pub const HANDLE_BASE: u32 = 0x8101_0001;
+
 /// Check if TPM 2.0 is present and functional.
 pub fn detect_tpm() -> Result<bool, TpmError> {
-    // Check /sys/class/tpm/tpm0 exists.
-    if !Path::new("/sys/class/tpm/tpm0").exists() {
+    if std::env::var_os("TPM2TOOLS_TCTI").is_none() && !Path::new("/sys/class/tpm/tpm0").exists() {
         return Ok(false);
     }
-    // Check tpm2_pcrread works.
-    let tool = which("tpm2_pcrread").ok_or_else(|| TpmError::ToolNotFound("tpm2_pcrread".into()))?;
-    let output = Command::new(tool).arg("sha256").output()?;
+    let output = Command::new(tool("tpm2_getcap")?).arg("properties-fixed").output()?;
     Ok(output.status.success())
 }
 
-/// Read current PCR values (SHA-256 bank).
+/// Read current PCR values of `bank` (e.g. "sha256").
 pub fn read_pcrs(bank: &str) -> Result<PcrInfo, TpmError> {
-    let tool = which("tpm2_pcrread").ok_or_else(|| TpmError::ToolNotFound("tpm2_pcrread".into()))?;
-    let output = Command::new(&tool).arg(bank).arg("--json").output()?;
-    if !output.status.success() {
-        return Err(TpmError::ToolFailed {
-            tool: "tpm2_pcrread".into(),
-            code: output.status.code().unwrap_or(-1),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        });
+    if bank.is_empty() || !bank.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(TpmError::Invalid(format!("bad PCR bank '{bank}'")));
     }
-    // tpm2_pcrread --json output is a JSON array of {pcr, value} objects.
-    let text = String::from_utf8_lossy(&output.stdout);
-    let pcrs = parse_pcr_json(&text, bank)?;
-    Ok(PcrInfo { bank: bank.into(), pcrs })
+    let output = run("tpm2_pcrread", Command::new(tool("tpm2_pcrread")?).arg(bank))?;
+    let text = String::from_utf8_lossy(&output);
+    Ok(PcrInfo { bank: bank.into(), pcrs: parse_pcrread(&text) })
 }
 
-fn parse_pcr_json(text: &str, bank: &str) -> Result<Vec<(u32, String)>, TpmError> {
-    // tpm2_pcrread output format (without --json) is:
-    //   sha256:
-    //     0 : 0x000000...
-    //     1 : 0x...
-    // We parse this text format (the --json flag is not always available).
+/// Parse `tpm2_pcrread` output:
+///
+/// ```text
+/// sha256:
+///   0 : 0x0000...
+///   7 : 0xABCD...
+/// ```
+fn parse_pcrread(text: &str) -> Vec<(u32, String)> {
     let mut pcrs = Vec::new();
     for line in text.lines() {
-        let trimmed = line.trim();
-        // Look for lines like "  0 : 0xABCDEF..."
-        if let Some(colon_pos) = trimmed.find(':') {
-            let idx_str = trimmed[..colon_pos].trim();
-            let val_str = trimmed[colon_pos + 1..].trim();
-            if let Ok(idx) = idx_str.parse::<u32>() {
-                if val_str.starts_with("0x") || val_str.starts_with("0X") {
-                    pcrs.push((idx, val_str.to_string()));
-                }
+        let Some((idx, val)) = line.trim().split_once(':') else { continue };
+        let (idx, val) = (idx.trim(), val.trim());
+        if let Ok(idx) = idx.parse::<u32>() {
+            if val.starts_with("0x") || val.starts_with("0X") {
+                pcrs.push((idx, val.to_string()));
             }
         }
     }
-    let _ = bank;
-    Ok(pcrs)
+    pcrs
 }
 
-/// Create a TPM-sealed AES key bound to the current PCR values.
-///
-/// The key is created in the owner hierarchy under a primary key. The key
-/// material is sealed against the specified PCRs — it can only be unsealed
-/// when the PCRs match their current values.
-///
-/// Returns the key's persistent handle (a hex string like "0x81000001").
-pub fn seal_key(
-    pcr_selection: &[u32],
-    key_path: &Path,
-) -> Result<TpmResult, TpmError> {
-    let createprimary = which("tpm2_createprimary").ok_or_else(|| TpmError::ToolNotFound("tpm2_createprimary".into()))?;
-    let create = which("tpm2_create").ok_or_else(|| TpmError::ToolNotFound("tpm2_create".into()))?;
-    let load = which("tpm2_load").ok_or_else(|| TpmError::ToolNotFound("tpm2_load".into()))?;
-    let evictcontrol = which("tpm2_evictcontrol").ok_or_else(|| TpmError::ToolNotFound("tpm2_evictcontrol".into()))?;
-
-    let ctx = key_path.with_extension("ctx");
-    let pub_key = key_path.with_extension("pub");
-    let priv_key = key_path.with_extension("priv");
-    let load_ctx = key_path.with_extension("loadctx");
-
-    // Build PCR selection string: "sha256:0,1,2,7"
-    let pcr_list = pcr_selection.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
-    let pcr_sel = format!("sha256:{}", pcr_list);
-
-    // Step 1: create primary key.
-    let output = Command::new(&createprimary)
-        .args(["-C", "o"])
-        .args(["-g", "sha256"])
-        .args(["-G", "rsa"])
-        .args(["-c", ctx.to_str().unwrap()])
-        .output()?;
-    if !output.status.success() {
-        return Ok(TpmResult {
-            operation: "seal".into(),
-            success: false,
-            tool: "tpm2_createprimary".into(),
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-            notes: vec!["Failed to create primary key".into()],
-        });
+/// Build a PCR selection string ("sha256:0,7"); empty input gives "".
+pub fn pcr_selection(pcrs: &[u32]) -> Result<String, TpmError> {
+    if pcrs.is_empty() {
+        return Ok(String::new());
     }
-
-    // Step 2: create sealed key bound to PCRs.
-    let output = Command::new(&create)
-        .args(["-C", ctx.to_str().unwrap()])
-        .args(["-g", "sha256"])
-        .args(["-i", "-"])  // read key material from stdin (we'll pipe random)
-        .args(["-u", pub_key.to_str().unwrap()])
-        .args(["-r", priv_key.to_str().unwrap()])
-        .args(["-L", &pcr_sel])
-        .output()?;
-    if !output.status.success() {
-        return Ok(TpmResult {
-            operation: "seal".into(),
-            success: false,
-            tool: "tpm2_create".into(),
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-            notes: vec!["Failed to create sealed key".into()],
-        });
+    if let Some(bad) = pcrs.iter().find(|&&p| p > 23) {
+        return Err(TpmError::Invalid(format!("PCR index {bad} is out of range 0-23")));
     }
-
-    // Step 3: load the key into the TPM.
-    let output = Command::new(&load)
-        .args(["-C", ctx.to_str().unwrap()])
-        .args(["-u", pub_key.to_str().unwrap()])
-        .args(["-r", priv_key.to_str().unwrap()])
-        .args(["-c", load_ctx.to_str().unwrap()])
-        .output()?;
-    if !output.status.success() {
-        return Ok(TpmResult {
-            operation: "seal".into(),
-            success: false,
-            tool: "tpm2_load".into(),
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-            notes: vec!["Failed to load key".into()],
-        });
-    }
-
-    // Step 4: make the key persistent.
-    let output = Command::new(&evictcontrol)
-        .args(["-C", "o"])
-        .args(["-c", load_ctx.to_str().unwrap()])
-        .args(["0x81000001"])
-        .output()?;
-
-    Ok(TpmResult {
-        operation: "seal".into(),
-        success: output.status.success(),
-        tool: "tpm2_evictcontrol".into(),
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        notes: vec![format!("Sealed key to PCRs: {}", pcr_sel)],
-    })
+    let list = pcrs.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
+    Ok(format!("sha256:{list}"))
 }
 
-/// Erase a TPM-sealed key (delete the persistent handle).
-///
-/// This permanently destroys the key. If the key was used to encrypt a
-/// device, the device's data becomes permanently unrecoverable.
-pub fn erase_key(handle: &str) -> Result<TpmResult, TpmError> {
-    let evictcontrol = which("tpm2_evictcontrol").ok_or_else(|| TpmError::ToolNotFound("tpm2_evictcontrol".into()))?;
-    let output = Command::new(&evictcontrol)
-        .args(["-C", "o"])
-        .args(["-c", handle])
-        .output()?;
-    Ok(TpmResult {
-        operation: "erase".into(),
-        success: output.status.success(),
-        tool: "tpm2_evictcontrol".into(),
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        notes: vec![format!("Erased TPM key handle {}", handle)],
-    })
+/// Parse a persistent handle ("0x81010001"); it must be in the persistent
+/// range 0x81000000-0x81FFFFFF.
+pub fn parse_handle(h: &str) -> Result<u32, TpmError> {
+    let t = h.trim();
+    let hex = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X"))
+        .ok_or_else(|| TpmError::Invalid(format!("handle '{h}' must be hex, like 0x81010001")))?;
+    let v = u32::from_str_radix(hex, 16)
+        .map_err(|_| TpmError::Invalid(format!("handle '{h}' is not hex")))?;
+    if v >> 24 != 0x81 {
+        return Err(TpmError::Invalid(format!("handle '{h}' is not a persistent handle (0x81xxxxxx)")));
+    }
+    Ok(v)
 }
 
-/// List all persistent objects in the TPM.
-pub fn list_persistent() -> Result<Vec<(String, String)>, TpmError> {
-    let tool = which("tpm2_getcap").ok_or_else(|| TpmError::ToolNotFound("tpm2_getcap".into()))?;
-    let output = Command::new(&tool).args(["handles-persistent"]).output()?;
-    if !output.status.success() {
-        return Err(TpmError::ToolFailed {
-            tool: "tpm2_getcap".into(),
-            code: output.status.code().unwrap_or(-1),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        });
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut handles = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("0x") {
-            // Format: "0x81000001rsa3048..."
-            let parts: Vec<&str> = trimmed.splitn(2, ':').collect();
-            let handle = parts[0].trim().to_string();
-            let desc = if parts.len() > 1 { parts[1].trim().to_string() } else { String::new() };
-            handles.push((handle, desc));
-        }
-    }
-    Ok(handles)
+/// First handle at or above `HANDLE_BASE` that is not in `used`.
+fn free_handle(used: &[String]) -> Result<u32, TpmError> {
+    let used: Vec<u32> = used.iter().filter_map(|h| parse_handle(h).ok()).collect();
+    (HANDLE_BASE..=0x81FF_FFFF).find(|h| !used.contains(h))
+        .ok_or_else(|| TpmError::KeyOperationFailed("no free persistent handle".into()))
 }
 
-/// High-level: perform a TPM-bound crypto erase on a device.
+fn handle_present(handle: u32) -> Result<bool, TpmError> {
+    Ok(list_persistent()?.iter().any(|(u, _)| parse_handle(u).ok() == Some(handle)))
+}
+
+/// A private scratch directory for TPM object files, removed on drop.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Result<Self, TpmError> {
+        let mut nonce = [0u8; 8];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+        let name: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = std::env::temp_dir().join(format!("scuttle-tpm-{name}"));
+        std::fs::create_dir(&dir)?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        Ok(Scratch(dir))
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.0.join(name).to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Seal a new random volume key in the TPM.
 ///
-/// This is a two-phase operation:
-///   1. If the device has a TPM-sealed key (handle exists), erase it.
-///   2. The device's encrypted data is now permanently unrecoverable.
-///
-/// Returns a TpmResult indicating success/failure.
-pub fn tpm_crypto_erase(handle: Option<&str>) -> Result<TpmResult, TpmError> {
+/// The key is created under an owner-hierarchy primary key, bound to
+/// `pcrs` (SHA-256 bank) when that list is non-empty, and made persistent
+/// at `handle`, or at the first free handle from `HANDLE_BASE` when `None`.
+/// A handle already in use is refused.
+pub fn seal_key(pcrs: &[u32], handle: Option<&str>) -> Result<SealedKey, TpmError> {
+    let sel = pcr_selection(pcrs)?;
     let handle = match handle {
-        Some(h) => h.to_string(),
-        None => {
-            // Auto-detect the first persistent handle.
-            let handles = list_persistent()?;
-            if handles.is_empty() {
-                return Err(TpmError::KeyOperationFailed(
-                    "no persistent TPM keys found; nothing to erase".into(),
-                ));
+        Some(h) => {
+            let v = parse_handle(h)?;
+            if handle_present(v)? {
+                return Err(TpmError::KeyOperationFailed(format!("handle 0x{v:08x} is already in use")));
             }
-            handles[0].0.clone()
+            v
+        }
+        None => {
+            let used: Vec<String> = list_persistent()?.into_iter().map(|(h, _)| h).collect();
+            free_handle(&used)?
         }
     };
-    erase_key(&handle)
+    let handle = format!("0x{handle:08x}");
+
+    let dir = Scratch::new()?;
+    let primary = dir.path("primary.ctx");
+    let policy = dir.path("policy.digest");
+    let pubf = dir.path("seal.pub");
+    let privf = dir.path("seal.priv");
+    let ctx = dir.path("seal.ctx");
+
+    run("tpm2_createprimary", Command::new(tool("tpm2_createprimary")?)
+        .args(["-C", "o", "-g", "sha256", "-G", "ecc", "-c", &primary]))?;
+
+    let mut create = Command::new(tool("tpm2_create")?);
+    create.args(["-C", &primary, "-g", "sha256", "-u", &pubf, "-r", &privf, "-i", "-"]);
+    if !sel.is_empty() {
+        run("tpm2_createpolicy", Command::new(tool("tpm2_createpolicy")?)
+            .args(["--policy-pcr", "-l", &sel, "-L", &policy]))?;
+        // Policy-only access: no userwithauth, so the PCR policy is required.
+        create.args(["-L", &policy, "-a", "fixedtpm|fixedparent|noda"]);
+    }
+    let mut key = [0u8; KEY_BYTES];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut key)?;
+    let created = run_with_stdin("tpm2_create", &mut create, &key);
+    key.iter_mut().for_each(|b| *b = 0);
+    created?;
+
+    run("tpm2_load", Command::new(tool("tpm2_load")?)
+        .args(["-C", &primary, "-u", &pubf, "-r", &privf, "-c", &ctx]))?;
+    run("tpm2_evictcontrol", Command::new(tool("tpm2_evictcontrol")?)
+        .args(["-C", "o", "-c", &ctx, &handle]))?;
+    Ok(SealedKey { handle, pcr_selection: sel })
 }
 
-fn which(tool: &str) -> Option<std::path::PathBuf> {
+/// Unseal the key at `handle`. `pcrs` must match the selection the key was
+/// sealed with (empty for a key sealed without PCRs). The caller should
+/// zero the returned buffer after use.
+pub fn unseal_key(handle: &str, pcrs: &[u32]) -> Result<Vec<u8>, TpmError> {
+    let h = format!("0x{:08x}", parse_handle(handle)?);
+    let sel = pcr_selection(pcrs)?;
+    let mut cmd = Command::new(tool("tpm2_unseal")?);
+    cmd.args(["-c", &h]);
+    let auth = format!("pcr:{sel}");
+    if !sel.is_empty() {
+        cmd.args(["-p", &auth]);
+    }
+    run("tpm2_unseal", &mut cmd)
+}
+
+/// Evict the persistent object at `handle`, destroying the key it holds.
+/// The handle must exist; success means it is gone afterwards.
+pub fn erase_key(handle: &str) -> Result<TpmResult, TpmError> {
+    let v = parse_handle(handle)?;
+    let h = format!("0x{v:08x}");
+    if !handle_present(v)? {
+        return Err(TpmError::KeyOperationFailed(format!("no persistent object at {h}")));
+    }
+    let output = Command::new(tool("tpm2_evictcontrol")?)
+        .args(["-C", "o", "-c", &h])
+        .stdin(Stdio::null())
+        .output()?;
+    let success = output.status.success() && !handle_present(v)?;
+    let mut notes = vec![format!("Evicted TPM persistent handle {h}")];
+    if !success {
+        notes.push("handle is still present after tpm2_evictcontrol".into());
+    }
+    Ok(TpmResult {
+        operation: "erase".into(),
+        success,
+        tool: "tpm2_evictcontrol".into(),
+        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+        notes,
+    })
+}
+
+/// List the TPM's persistent handles as (handle, description) pairs. The
+/// description is empty: `tpm2_getcap handles-persistent` reports handles.
+pub fn list_persistent() -> Result<Vec<(String, String)>, TpmError> {
+    let out = run("tpm2_getcap", Command::new(tool("tpm2_getcap")?).arg("handles-persistent"))?;
+    Ok(parse_handles(&String::from_utf8_lossy(&out)))
+}
+
+/// Parse `tpm2_getcap handles-persistent` output, a YAML list:
+///
+/// ```text
+/// - 0x81000001
+/// - 0x81010001
+/// ```
+fn parse_handles(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .map(|l| l.trim().trim_start_matches('-').trim())
+        .filter(|l| l.starts_with("0x") || l.starts_with("0X"))
+        .map(|l| {
+            let (h, d) = l.split_once(char::is_whitespace).unwrap_or((l, ""));
+            (h.to_string(), d.trim().to_string())
+        })
+        .collect()
+}
+
+/// Crypto erase through the TPM: evict the key at `handle`.
+pub fn tpm_crypto_erase(handle: &str) -> Result<TpmResult, TpmError> {
+    erase_key(handle)
+}
+
+fn tool(name: &str) -> Result<PathBuf, TpmError> {
+    which(name).ok_or_else(|| TpmError::ToolNotFound(name.into()))
+}
+
+fn failed(name: &str, out: &std::process::Output) -> TpmError {
+    TpmError::ToolFailed {
+        tool: name.into(),
+        code: out.status.code().unwrap_or(-1),
+        stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+    }
+}
+
+/// Run a tool; its stdout on success, ToolFailed otherwise.
+fn run(name: &str, cmd: &mut Command) -> Result<Vec<u8>, TpmError> {
+    let out = cmd.stdin(Stdio::null()).output()?;
+    if out.status.success() { Ok(out.stdout) } else { Err(failed(name, &out)) }
+}
+
+/// Run a tool with `input` on its stdin.
+fn run_with_stdin(name: &str, cmd: &mut Command, input: &[u8]) -> Result<Vec<u8>, TpmError> {
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        stdin.write_all(input)?;
+    }
+    let out = child.wait_with_output()?;
+    if out.status.success() { Ok(out.stdout) } else { Err(failed(name, &out)) }
+}
+
+fn which(tool: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
         let candidate = dir.join(tool);
@@ -302,33 +351,65 @@ mod tests {
     }
 
     #[test]
-    fn parse_pcr_json_parses_standard_format() {
+    fn parse_pcrread_parses_standard_format() {
         let text = "sha256:\n  0 : 0x0000000000000000000000000000000000000000000000000000000000000000\n  1 : 0x1234567890abcdef\n";
-        let pcrs = parse_pcr_json(text, "sha256").unwrap();
+        let pcrs = parse_pcrread(text);
         assert_eq!(pcrs.len(), 2);
         assert_eq!(pcrs[0].0, 0);
         assert_eq!(pcrs[0].1, "0x0000000000000000000000000000000000000000000000000000000000000000");
         assert_eq!(pcrs[1].0, 1);
         assert!(pcrs[1].1.starts_with("0x1234"));
+        assert!(parse_pcrread("no pcrs here\n").is_empty());
     }
 
     #[test]
-    fn parse_pcr_json_empty_returns_empty() {
-        let pcrs = parse_pcr_json("no pcrs here\n", "sha256").unwrap();
-        assert!(pcrs.is_empty());
+    fn parse_handles_reads_yaml_list() {
+        let h = parse_handles("- 0x81000001\n- 0x81010002\n");
+        assert_eq!(h, vec![("0x81000001".to_string(), String::new()), ("0x81010002".to_string(), String::new())]);
+        assert!(parse_handles("").is_empty());
     }
 
     #[test]
-    fn detect_tpm_returns_bool() {
-        // Either true (TPM present) or false (no TPM) — both are valid.
-        let r = detect_tpm();
-        assert!(r.is_ok() || r.is_err());
+    fn handles_are_validated() {
+        assert_eq!(parse_handle("0x81010001").unwrap(), 0x8101_0001);
+        assert!(parse_handle("0x01000001").is_err(), "not persistent");
+        assert!(parse_handle("81010001").is_err(), "needs 0x");
+        assert!(parse_handle("0xZZ").is_err());
     }
 
     #[test]
-    fn tpm_crypto_erase_without_handle_returns_error_if_no_keys() {
-        // Without a TPM or keys, this should return an error.
-        let r = tpm_crypto_erase(None);
-        assert!(r.is_err() || r.is_ok()); // depends on environment
+    fn free_handle_skips_used_ones() {
+        let used = vec!["0x81010001".to_string(), "0x81010002".to_string(), "0x81000001".to_string()];
+        assert_eq!(free_handle(&used).unwrap(), 0x8101_0003);
+        assert_eq!(free_handle(&[]).unwrap(), HANDLE_BASE);
+    }
+
+    #[test]
+    fn pcr_selection_is_built_and_checked() {
+        assert_eq!(pcr_selection(&[0, 7]).unwrap(), "sha256:0,7");
+        assert_eq!(pcr_selection(&[]).unwrap(), "");
+        assert!(pcr_selection(&[24]).is_err());
+    }
+
+    #[test]
+    fn bad_bank_is_refused_before_running_a_tool() {
+        assert!(matches!(read_pcrs("sha256;x"), Err(TpmError::Invalid(_))));
+    }
+
+    #[test]
+    fn stdin_reaches_the_tool() {
+        let out = run_with_stdin("cat", &mut Command::new("cat"), b"key-bytes").unwrap();
+        assert_eq!(out, b"key-bytes");
+        assert!(matches!(run("false", &mut Command::new("false")), Err(TpmError::ToolFailed { .. })));
+    }
+
+    #[test]
+    fn scratch_dir_is_private_and_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let s = Scratch::new().unwrap();
+        let p = s.0.clone();
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o700);
+        drop(s);
+        assert!(!p.exists());
     }
 }

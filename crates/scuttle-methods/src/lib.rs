@@ -92,8 +92,8 @@ pub fn random(prng: Arc<dyn PrngProvider>) -> MethodSpec {
 ///   6. bitwise complement of pass 5
 ///   7. PRNG stream
 ///
-/// Passes 1/2/4/5/6 use bytes sampled at dispatch time (not fixed patterns).
-/// For v0.1 we pre-sample them at method-build time using the supplied PRNG.
+/// Passes 1/2/4/5/6 use random bytes, drawn from kernel entropy each time
+/// the method is built (once per job).
 pub fn dod_522022m(prng: Arc<dyn PrngProvider>) -> MethodSpec {
     // Sample three random bytes (for passes 1, 4, 5).
     let mut seed_buf = [0u8; 32];
@@ -135,12 +135,9 @@ pub fn dod_short(prng: Arc<dyn PrngProvider>) -> MethodSpec {
     }
 }
 
-/// Gutmann 35-pass — ported verbatim from `method.c`.
-/// The middle 27 passes are static patterns; the first 4 and last 4 are PRNG
-/// streams. The middle 27 are shuffled by a Fisher–Yates step;
-/// for v0.1 determinism we ship them in book order (the shuffle is a
-/// hardening feature for adversaries who can predict the wipe order; it is
-/// not strictly required by the Gutmann paper).
+/// Gutmann 35-pass. The first 4 and last 4 passes are PRNG streams; the
+/// middle 27 are the static patterns of the Gutmann paper, applied in a
+/// random order (Fisher–Yates with kernel entropy), as the paper asks.
 pub fn gutmann(prng: Arc<dyn PrngProvider>) -> MethodSpec {
     // Book of 35 patterns (4 random + 27 static + 4 random).
     let mut passes: Vec<PassSpec> = Vec::with_capacity(35);
@@ -174,7 +171,9 @@ pub fn gutmann(prng: Arc<dyn PrngProvider>) -> MethodSpec {
         &[0xB6, 0xDB, 0x6D],
         &[0xDB, 0x6D, 0xB6],
     ];
-    for s in statics { passes.push(PassSpec::StaticPattern(s.to_vec())); }
+    let mut middle: Vec<&[u8]> = statics.to_vec();
+    shuffle(&mut middle);
+    for s in middle { passes.push(PassSpec::StaticPattern(s.to_vec())); }
     for _ in 0..4 { passes.push(PassSpec::PrngStream); }
     MethodSpec {
         label: "Gutmann Wipe",
@@ -183,9 +182,22 @@ pub fn gutmann(prng: Arc<dyn PrngProvider>) -> MethodSpec {
     }
 }
 
+/// Fisher–Yates shuffle driven by kernel entropy. If entropy cannot be
+/// read the order is left unchanged.
+fn shuffle<T>(v: &mut [T]) {
+    let mut words = vec![0u8; 8 * v.len()];
+    if scuttle_prng::read_entropy(&mut words).is_err() {
+        return;
+    }
+    for i in (1..v.len()).rev() {
+        let w = u64::from_le_bytes(words[8 * i..8 * i + 8].try_into().unwrap());
+        v.swap(i, (w % (i as u64 + 1)) as usize);
+    }
+}
+
 /// RCMP TSSIT OPS-II — 7 rounds of (random byte, complement, random byte,
 /// complement, random byte, complement, final random). The full upstream
-/// implementation is rounds-dependent; we ship the canonical 7-pass single
+/// implementation is rounds-dependent; we ship the standard 7-pass single
 /// round and rely on the wipe engine to repeat if `rounds > 1`.
 pub fn rcmp_ops2(prng: Arc<dyn PrngProvider>) -> MethodSpec {
     let mut seed_buf = [0u8; 4];
@@ -288,6 +300,21 @@ mod tests {
         assert_eq!(dod_522022m(prng.clone()).pass_count(), 7);
         assert_eq!(dod_short(prng.clone()).pass_count(), 3);
         assert_eq!(gutmann(prng.clone()).pass_count(), 35);
+        // The middle 27 are a permutation of the book patterns, and the
+        // order differs between runs.
+        let middle = |m: MethodSpec| -> Vec<Vec<u8>> {
+            m.passes[4..31].iter().map(|p| match p {
+                PassSpec::StaticPattern(b) => b.clone(),
+                other => panic!("expected a static pattern, got {other:?}"),
+            }).collect()
+        };
+        let a = middle(gutmann(prng.clone()));
+        let mut sorted_a = a.clone();
+        sorted_a.sort();
+        let mut sorted_b = middle(gutmann(prng.clone()));
+        sorted_b.sort();
+        assert_eq!(sorted_a, sorted_b);
+        assert!((0..8).any(|_| middle(gutmann(prng.clone())) != a), "Gutmann order never changed");
         assert_eq!(rcmp_ops2(prng.clone()).pass_count(), 7);
         assert_eq!(hmg_is5_enhanced(prng.clone()).pass_count(), 3);
         assert_eq!(schneier7(prng.clone()).pass_count(), 7);

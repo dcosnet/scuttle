@@ -8,13 +8,13 @@
 | **Working Title** | Scuttle (interim; successor name TBD by community) |
 | **Lineage** | Inspired by [nwipe](https://github.com/martijnvanbrummelen/nwipe) and DBAN; independent reimplementation |
 | **License** | GPL-2.0-or-later; all new code GPL-2.0+ compatible |
-| **Status** | Draft v0.1 — pre-implementation architectural manifest |
+| **Status** | Design manifest, written before implementation; the code (v1.1.0) is the reference where they differ |
 | **Steward** | Open community; governance model defined in §13 |
 | **Scope** | Architectural, cryptographic, operational, and conformance specification |
 
 ---
 
-> **Reading guide.** This document is the canonical architectural reference for the Scuttle fork. It is written for contributors, security reviewers, compliance auditors, and integrators. It is not a user manual — operator documentation will be generated from this manifest and the inline docstrings of the implementation. Where the user-facing surface and the internal architecture diverge, the operator surface is the source of truth for *behavior* and this manifest is the source of truth for *structure*.
+> **Reading guide.** This document is the architectural reference for the Scuttle fork. It is written for contributors, security reviewers, compliance auditors, and integrators. It is not a user manual — operator documentation will be generated from this manifest and the inline docstrings of the implementation. Where the user-facing surface and the internal architecture diverge, the operator surface is the source of truth for *behavior* and this manifest is the source of truth for *structure*.
 
 ---
 
@@ -472,7 +472,7 @@ int nwipe_job_run(nwipe_job_t *job, nwipe_result_t *out);
 
 **Purpose.** Provide a uniform interface to every pseudo-random number generator the framework can use for wipe passes. Replace the `prng.c` switch statement in upstream nwipe with a registry of dynamically-loaded providers.
 
-**Scope — in:** every PRNG listed in the user manifest, organized into three tiers:
+**Scope — in:** every PRNG listed in the project manifest, organized into three tiers:
 
 *Current (preserved from upstream nwipe):*
 - AES-CTR (already in `src/aes/`)
@@ -634,7 +634,7 @@ int nwipe_verify(nwipe_job_t *job, nwipe_pass_plan_t *pass,
 **Scope — in:**
 - A **job descriptor** capturing: job ID (UUID v4), timestamp (UTC, RFC 3339), operator identity, machine identity (hostname + chassis serial), device path/model/serial/WWN/firmware rev, method, PRNG(s) and their seed digests, hash algorithm, verification results, duration, bandwidth, average speed, retry counts, SMART delta (health before/after).
 - An **advanced mode** that builds a Merkle tree over per-block hashes of the wiped device, exposes the root, and signs the root (and the job descriptor) with an operator key.
-- **Output formats:** JSON (canonical, deterministic), XML, CSV, PDF (typeset), HTML (self-contained), YAML. JSON is mandatory; others are exporter plugins.
+- **Output formats:** JSON (sorted keys, deterministic), XML, CSV, PDF (typeset), HTML (self-contained), YAML. JSON is mandatory; others are exporter plugins.
 
 **Scope — out:**
 - Key management — keys are supplied by Layer 18 (HSM/TPM/OpenSSL engine) or loaded from a configured path. The audit engine does not generate or store private keys.
@@ -696,10 +696,10 @@ int nwipe_audit_build_merkle(nwipe_audit_record_t *rec,
 - Consumed by Layer 11 (Reporting) for the human-readable report.
 - Consumed by Layer 13 (UI) for the on-screen "success" view.
 - Consumed by Layer 14 (Enterprise Features) for remote logging and webhook emission.
-- The JSON form is the canonical on-disk artifact; all other formats are derived from it.
+- The JSON form is the primary on-disk artifact; all other formats are derived from it.
 
 **Conformance:**
-- The JSON form must be canonical (sorted keys, no extra whitespace) so that the same record produces the same byte sequence on any build. This is required for signature reproducibility.
+- The JSON form must be deterministic (sorted keys, no extra whitespace) so that the same record produces the same byte sequence on any build. This is required for signature reproducibility.
 - A signed certificate must verify against the operator's published public key using a standard tool (`gpg --verify` for OpenPGP, `openssl cms -verify` for X.509).
 - The Merkle root construction must match RFC 6962's structure (so it can be verified by third-party tooling).
 
@@ -861,7 +861,7 @@ int  nwipe_scheduler_resume_group(nwipe_scheduler_t *s, const char *group_id);
 
 ### Layer 11 — Reporting
 
-**Purpose.** Produce human-readable reports for operators, auditors, executives, and researchers. Reports are derived from the canonical audit record (Layer 7); they are presentation, not source of truth.
+**Purpose.** Produce human-readable reports for operators, auditors, executives, and researchers. Reports are derived from the audit record (Layer 7); they are presentation, not source of truth.
 
 **Scope — in:**
 - **Summary**: one page per job, one row per device, key facts only.
@@ -978,7 +978,7 @@ int nwipe_plugin_load_file(nwipe_registry_t *reg, const char *path);
 **Scope — out:**
 - Mobile app — explicitly out of scope. Sanitization is not a phone-friendly activity.
 
-**Public interface (sketch):** the CLI surface, which is the canonical contract:
+**Public interface (sketch):** the CLI surface, which is the binding contract:
 
 ```
 scuttle list [--bus=TYPE] [--json]
@@ -1041,7 +1041,7 @@ GET  /v1/healthz
 
 **Integration points:**
 - The remote agent is the REST API in `serve --mode=rest` mode (Layer 13).
-- The audit records produced are the same canonical JSON as in single-host mode; the only addition is the operator DN and the CA-signed certificate chain.
+- The audit records produced are the same sorted-key JSON as in single-host mode; the only addition is the operator DN and the CA-signed certificate chain.
 - The webhook payload is a subset of the audit record, suitable for Slack/Teams/email gateways.
 
 **Conformance:**
@@ -1631,7 +1631,7 @@ For each class, the framework emits a structured conformance block in the certif
 
 Every tagged release of Scuttle must be bit-for-bit reproducible from:
 
-1. The tagged commit on the canonical git repository.
+1. The tagged commit on the main git repository.
 2. A published build environment specification (a Dockerfile or a Nix flake).
 
 The CI pipeline verifies reproducibility on every release candidate by building twice on different hosts and comparing SHA-256 of the resulting tarball. A non-reproducible release candidate blocks the release.
@@ -1674,7 +1674,7 @@ The build system is meson (replacing autotools from upstream nwipe — meson's `
 
 ### 12.1 What Stays the Same
 
-- The `nwipe` binary name is preserved as a symlink to `scuttle` for compatibility with existing PXE configs and operator muscle memory. (`scuttle` is the canonical name; `nwipe` is the alias.)
+- The `nwipe` binary name is preserved as a symlink to `scuttle` for compatibility with existing PXE configs and operator muscle memory. (`scuttle` is the primary name; `nwipe` is the alias.)
 - The ncurses UI is recognizable to any upstream nwipe user. The device list, method selection, and progress display are in the same places. New features (profiles, verification level, certificate preview) are accessible but not imposed.
 - Every upstream wipe method is preserved, byte-for-byte, under the `Legacy` profile family (§7.1). A user running `nwipe --method=dod` will get the same bytes on disk as upstream nwipe.
 
@@ -1754,7 +1754,7 @@ CVEs are requested for any vulnerability that meets at least one of:
 
 - Allows an attacker to make the framework report a successful wipe when the wipe did not occur
 - Allows an attacker to recover key material from process memory
-- Allows an attacker to forge an audit signature
+- Allows an attacker to fake an audit signature
 - Allows a malicious plugin to escape its expected scope
 - Crashes the framework (denial of service during a wipe)
 
@@ -1772,7 +1772,7 @@ The project follows the Contributor Covenant 2.1 code of conduct. Enforcement is
 
 ## 14. Source Tree (Expanded)
 
-The expanded source tree below reflects the layered architecture. Each subdirectory maps to a layer or a plugin kind. The tree is the canonical reference for contributor orientation.
+The expanded source tree below reflects the layered architecture. Each subdirectory maps to a layer or a plugin kind. The tree is the reference for contributor orientation.
 
 ```
 scuttle/
@@ -1881,7 +1881,7 @@ scuttle/
 │
 ├── certificates/                  # Layer 7 (Cryptographic Audit)
 │   ├── audit_record.c             # nwipe_audit_record build / serialize
-│   ├── canonical_json.c           # canonical (sorted-key) JSON
+│   ├── sorted_json.c              # sorted-key JSON
 │   ├── sign.c                     # nwipe_audit_sign dispatcher
 │   ├── merkle.c                   # Merkle root computation
 │   └── exporters/                 # Layer 12 plugin kind: exporters/
@@ -2036,7 +2036,7 @@ scuttle/
 │   │   ├── test_round_robin.c
 │   │   ├── test_zone_aware.c
 │   │   ├── test_verify_*.c
-│   │   ├── test_audit_canonical.c
+│   │   ├── test_audit_sorted_json.c
 │   │   ├── test_merkle.c
 │   │   └── test_round_size.c      # preserved from upstream
 │   ├── kat/                       # Known Answer Test vectors

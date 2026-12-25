@@ -11,7 +11,7 @@
 //!     The policy engine (in `scuttle-policy`) consumes the `policy_map` to
 //!     pick the right policy for a given device.
 //!
-//! v0.4 scope: both legacy and modern profiles load from the same TOML schema.
+//! Both legacy and modern profiles load from the same TOML schema.
 //! Legacy profiles have no `policy_map` and no `constraints`; modern profiles
 //! have both. The resolver distinguishes them via the presence of
 //! `policy_map`.
@@ -24,7 +24,7 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use scuttle_methods::{by_name as method_by_name, MethodSpec};
-use scuttle_prng::{ChaCha20Prng, PrngProvider};
+use scuttle_prng::PrngProvider;
 
 #[derive(Debug, Error)]
 pub enum ProfileError {
@@ -40,7 +40,8 @@ pub enum ProfileError {
 
 /// NIST SP 800-88 sanitization class for a profile.
 /// Most legacy profiles are "Clear" (overwrite); none of the legacy profiles
-/// ship as "Purge" because firmware erase is Layer 9 (v0.6).
+/// ship as "Purge": purge needs a firmware erase (Layer 9), which only
+/// modern profiles request through their policies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NistClass {
@@ -122,6 +123,25 @@ impl Default for ProfileConstraints {
     }
 }
 
+impl ProfileConstraints {
+    /// Rounds needed so that `passes_per_round * rounds` reaches
+    /// `minimum_passes` (never fewer than `rounds`).
+    pub fn rounds_for(&self, passes_per_round: usize, rounds: u32) -> u32 {
+        let min = self.minimum_passes.unwrap_or(1) as usize;
+        let per = passes_per_round.max(1);
+        rounds.max(min.div_ceil(per) as u32).max(1)
+    }
+    pub fn abort_on_verify_failure(&self) -> bool {
+        self.abort_on_verify_failure.unwrap_or(true)
+    }
+    pub fn require_signed_certificate(&self) -> bool {
+        self.require_signed_certificate.unwrap_or(false)
+    }
+    pub fn require_secure_erase_capable(&self) -> bool {
+        self.require_secure_erase_capable.unwrap_or(false)
+    }
+}
+
 /// A resolved profile — ready to feed into the wipe engine or policy engine.
 #[derive(Clone)]
 pub struct ResolvedProfile {
@@ -167,10 +187,10 @@ impl std::fmt::Debug for ResolvedProfile {
     }
 }
 
-/// Resolve a PRNG by name. Returns a default (ChaCha20) if name is None.
+/// Resolve a PRNG by name; `None` gives the default provider.
 fn resolve_prng(name: Option<&str>) -> Result<Arc<dyn PrngProvider>, ProfileError> {
     let prng: Arc<dyn PrngProvider> = match name {
-        None => Arc::new(ChaCha20Prng),
+        None => scuttle_prng::default_provider(),
         Some(n) => arc_for_prng_name(n)?,
     };
     Ok(prng)
@@ -178,23 +198,8 @@ fn resolve_prng(name: Option<&str>) -> Result<Arc<dyn PrngProvider>, ProfileErro
 
 /// Build an `Arc<dyn PrngProvider>` from a (case-insensitive) name.
 fn arc_for_prng_name(name: &str) -> Result<Arc<dyn PrngProvider>, ProfileError> {
-    Ok(match name.to_ascii_lowercase().as_str() {
-        // v0.1 legacy PRNGs:
-        "chacha20 (csprng)" | "chacha20" => Arc::new(ChaCha20Prng),
-        "aes-256-ctr (csprng)" | "aes-256-ctr" | "aes_ctr_prng" | "aes-ctr" => Arc::new(scuttle_prng::AesCtrPrng),
-        "isaac-64 (csprng)" | "isaac-64" | "isaac64" | "isaac" => Arc::new(scuttle_prng::Isaac64Prng),
-        "mersenne twister" | "mersenne" | "twister" | "mt19937" => Arc::new(scuttle_prng::Mt19937Prng),
-        "xoroshiro-256" | "xoroshiro256_prng" => Arc::new(scuttle_prng::Xoroshiro256Prng),
-        "splitmix64" => Arc::new(scuttle_prng::SplitMix64Prng),
-        "lagged fibonacci" | "add_lagg_fibonacci_prng" | "alfg" => Arc::new(scuttle_prng::AlfgPrng),
-        // v0.3 modern PRNGs:
-        "blake3-xof (csprng)" | "blake3-xof" | "blake3_xof" => Arc::new(scuttle_prng::Blake3XofPrng),
-        "xchacha20 (csprng)" | "xchacha20" => Arc::new(scuttle_prng::XChaCha20Prng),
-        "shake128 (csprng)" | "shake128" => Arc::new(scuttle_prng::Shake128Prng),
-        "shake256 (csprng)" | "shake256" => Arc::new(scuttle_prng::Shake256Prng),
-        "salsa20 (csprng)" | "salsa20" => Arc::new(scuttle_prng::Salsa20Prng),
-        other => return Err(ProfileError::UnknownPrng { name: other.into(), prng: other.into() }),
-    })
+    scuttle_prng::arc_by_name(name)
+        .ok_or_else(|| ProfileError::UnknownPrng { name: name.into(), prng: name.into() })
 }
 
 /// Load a single profile (legacy or modern) from its TOML text and resolve it.
@@ -244,7 +249,7 @@ pub fn load_from_toml(name: &str, toml_text: &str) -> Result<ResolvedProfile, Pr
 /// The catalog of embedded profile TOML files (legacy + modern).
 /// Names are matched case-insensitively.
 pub static PROFILES: &[(&str, &str)] = &[
-    // v0.2 legacy profiles (§7.1):
+    // Legacy profiles (§7.1):
     ("legacy_zero",     include_str!("../../../profiles/legacy_zero.profile.toml")),
     ("legacy_one",      include_str!("../../../profiles/legacy_one.profile.toml")),
     ("legacy_random",   include_str!("../../../profiles/legacy_random.profile.toml")),
@@ -254,7 +259,7 @@ pub static PROFILES: &[(&str, &str)] = &[
     ("legacy_hmg",      include_str!("../../../profiles/legacy_hmg.profile.toml")),
     ("legacy_schneier", include_str!("../../../profiles/legacy_schneier.profile.toml")),
     ("legacy_bmb",      include_str!("../../../profiles/legacy_bmb.profile.toml")),
-    // v0.4 modern profiles (§7.2):
+    // Modern profiles (§7.2):
     ("quick_clear",     include_str!("../../../profiles/quick_clear.profile.toml")),
     ("modern_random",   include_str!("../../../profiles/modern_random.profile.toml")),
     ("nist_clear",      include_str!("../../../profiles/nist_clear.profile.toml")),
@@ -268,7 +273,7 @@ pub static PROFILES: &[(&str, &str)] = &[
     ("custom",          include_str!("../../../profiles/custom.profile.toml")),
 ];
 
-/// Backward-compat alias for v0.2 callers.
+/// Alias of the profile lookup kept for older callers.
 pub static LEGACY_PROFILES: &[(&str, &str)] = PROFILES;
 
 /// Resolve a profile by name from the embedded catalog.
@@ -381,6 +386,15 @@ mod tests {
         assert_eq!(p.verify, "every");
         assert_eq!(p.certificate, "both");
         assert_eq!(p.constraints.minimum_passes, Some(3));
+    }
+
+    #[test]
+    fn rounds_for_reaches_minimum_passes() {
+        let c = ProfileConstraints { minimum_passes: Some(7), ..Default::default() };
+        assert_eq!(c.rounds_for(1, 1), 7);
+        assert_eq!(c.rounds_for(3, 1), 3);
+        assert_eq!(c.rounds_for(7, 1), 1);
+        assert_eq!(c.rounds_for(35, 2), 2);
     }
 
     #[test]

@@ -3,6 +3,8 @@ name = "scuttle-methods"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 description = "Legacy method catalog (Zero, One, DoD 5220.22-M, Gutmann, RCMP OPS-II, HMG IS5, Schneier, BMB, Random)"
 
 [dependencies]

@@ -15,11 +15,17 @@
 //!     rounds: 1
 //!     priority: 10        # for priority mode
 //!     group: fleet-a      # for groups mode
+//!     noblank: false
 //!   - device: /dev/sdb
 //!     method: gutmann
 //!     hash: blake3
 //!     verify: every
+//! certificate: json       # none|json|pdf|xml|csv|html|yaml|both|all (default json)
+//! out_dir: ./certs        # where certificates go (default: current directory)
 //! ```
+//!
+//! `scuttle batch` refuses to touch a real block device unless it is given
+//! `--i-know-this-destroys-data`, and refuses mounted devices.
 
 use std::path::Path;
 use serde::Deserialize;
@@ -29,7 +35,6 @@ use scuttle_devices::{Bus, NwipeDevice};
 use scuttle_methods::{by_name as method_by_name, MethodSpec};
 use scuttle_scheduler::{JobSpec, ScheduleMode, Scheduler};
 use scuttle_core::JobOptions;
-use scuttle_prng::ChaCha20Prng;
 use std::sync::Arc;
 
 #[derive(Debug, Error)]
@@ -46,6 +51,8 @@ pub enum BatchError {
     UnknownMode(String),
     #[error("unknown verify level '{0}'")]
     UnknownVerify(String),
+    #[error("unknown PRNG '{0}'")]
+    UnknownPrng(String),
 }
 
 /// Parsed batch spec.
@@ -55,6 +62,12 @@ pub struct BatchSpec {
     #[serde(default)]
     pub max_concurrency: Option<usize>,
     pub jobs: Vec<BatchJob>,
+    /// Certificate format(s) written per job (default "json").
+    #[serde(default)]
+    pub certificate: Option<String>,
+    /// Directory for the certificates (default: current directory).
+    #[serde(default)]
+    pub out_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -113,6 +126,14 @@ impl BatchSpec {
     /// `/sys/block` enumeration; if not found, a synthetic descriptor is
     /// created from the file metadata.
     pub fn build_scheduler(&self) -> Result<Scheduler, BatchError> {
+        self.build_scheduler_with_cancel(None)
+    }
+
+    /// Like `build_scheduler`, with a cancel flag shared by every job.
+    pub fn build_scheduler_with_cancel(
+        &self,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Scheduler, BatchError> {
         let mode = self.schedule_mode()?;
         let mut scheduler = Scheduler::new(mode);
         if let Some(mc) = self.max_concurrency {
@@ -152,7 +173,11 @@ impl BatchSpec {
                     overwrite_recommended_after_purge: false,
                     rationale: "batch job".into(),
                 });
-            let prng: Arc<dyn scuttle_prng::PrngProvider> = Arc::new(ChaCha20Prng);
+            let prng: Arc<dyn scuttle_prng::PrngProvider> = match &bj.prng {
+                Some(name) => scuttle_prng::arc_by_name(name)
+                    .ok_or_else(|| BatchError::UnknownPrng(name.clone()))?,
+                None => scuttle_prng::default_provider(),
+            };
             let method: MethodSpec = method_by_name(&bj.method, prng)
                 .ok_or_else(|| BatchError::UnknownMethod(bj.method.clone()))?;
             let hash_name = bj.hash.clone().unwrap_or_else(|| "SHA-256".into());
@@ -161,6 +186,9 @@ impl BatchSpec {
                 "none" | "off" => scuttle_verify::VerifyLevel::None,
                 "final" | "last" => scuttle_verify::VerifyLevel::FinalPass,
                 "every" | "all" => scuttle_verify::VerifyLevel::EveryPass,
+                "spot" => scuttle_verify::VerifyLevel::Spot5Pct,
+                "entire" => scuttle_verify::VerifyLevel::EntireDevice,
+                "statistical" | "full" => scuttle_verify::VerifyLevel::FullStatistical,
                 other => return Err(BatchError::UnknownVerify(other.into())),
             };
             let opts = JobOptions {
@@ -170,6 +198,8 @@ impl BatchSpec {
                 rounds: bj.rounds.unwrap_or(1),
                 on_progress: None,
                 firmware_erase: None,
+                cancel: cancel.clone(),
+                ..Default::default()
             };
             scheduler.add_job(JobSpec {
                 device_path: dev_path,
@@ -215,13 +245,13 @@ jobs:
 
     #[test]
     fn schedule_mode_resolves() {
-        let spec = BatchSpec { mode: "parallel".into(), max_concurrency: None, jobs: vec![] };
+        let spec = BatchSpec { mode: "parallel".into(), max_concurrency: None, jobs: vec![], certificate: None, out_dir: None };
         assert_eq!(spec.schedule_mode().unwrap(), ScheduleMode::Parallel);
     }
 
     #[test]
     fn unknown_mode_returns_error() {
-        let spec = BatchSpec { mode: "nonexistent".into(), max_concurrency: None, jobs: vec![] };
+        let spec = BatchSpec { mode: "nonexistent".into(), max_concurrency: None, jobs: vec![], certificate: None, out_dir: None };
         assert!(spec.schedule_mode().is_err());
     }
 

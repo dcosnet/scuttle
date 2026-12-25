@@ -4,7 +4,7 @@
 //! (media descriptor, operator intent) to (sequence of operations). Policies
 //! are the only place where storage-class knowledge lives.
 //!
-//! v0.4 scope: a policy registry with a small set of built-in policies
+//! A policy registry with a small set of built-in policies
 //! covering the most common media classes (HDD overwrite, SSD purge+overwrite,
 //! NVMe sanitize+overwrite, PMEM crypto-erase, virtual/loop overwrite,
 //! freespace overwrite). The policy engine is invoked by the CLI when the
@@ -17,8 +17,8 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use scuttle_devices::NwipeDevice;
-use scuttle_media::{MediaDescriptor, NistClass, PurgeMethod};
-use scuttle_methods::{MethodSpec, PassSpec};
+use scuttle_media::{MediaDescriptor, NistClass};
+use scuttle_methods::MethodSpec;
 use scuttle_prng::PrngProvider;
 
 #[derive(Debug, Error)]
@@ -117,7 +117,7 @@ pub struct WipePlan {
     pub noblank: bool,
     pub nist_class: NistClass,
     pub rationale: String,
-    /// v0.6: optional firmware erase step to run BEFORE the overwrite passes.
+    /// Optional firmware erase step to run BEFORE the overwrite passes.
     /// If set, the wipe engine invokes `scuttle_firmware::run_firmware_erase`
     /// before running `method`.
     pub firmware_erase: Option<scuttle_media::PurgeMethod>,
@@ -136,7 +136,8 @@ impl Default for PolicyRegistry {
     fn default() -> Self {
         let mut r = Self { policies: Vec::new() };
         r.register("hdd_cmr",         Arc::new(policy_hdd_overwrite));
-        r.register("hdd_smr",         Arc::new(policy_hdd_overwrite)); // SMR uses same logic; zone-awareness scheduled for a future release
+        // SMR: same plan; the wipe engine handles zones on host-managed drives.
+        r.register("hdd_smr",         Arc::new(policy_hdd_overwrite));
         r.register("ssd_sata",        Arc::new(policy_ssd_purge_then_overwrite));
         r.register("ssd_sas",         Arc::new(policy_ssd_purge_then_overwrite));
         r.register("ssd_usb",         Arc::new(policy_ssd_purge_then_overwrite));
@@ -270,7 +271,7 @@ fn policy_ssd_purge_then_overwrite(
         OperatorIntent::NistPurge | OperatorIntent::Enterprise | OperatorIntent::Forensic
         | OperatorIntent::Government | OperatorIntent::AirGap | OperatorIntent::Paranoid => {
             if supports_purge {
-                // v0.6: firmware ATA SE + 7-pass DoD overwrite (belt-and-braces).
+                // Firmware ATA SE + 7-pass DoD overwrite (belt-and-braces).
                 (scuttle_methods::dod_522022m(prng), 1, "every", "both", false,
                  format!("SSD Purge+Overwrite: firmware ATA {}Secure Erase (Layer 9) followed by 7-pass DoD overwrite as belt-and-braces.",
                     if dev.supports_ata_se_enhanced { "Enhanced " } else { "" }))
@@ -335,17 +336,16 @@ fn policy_pmem_crypto_erase(
     intent: OperatorIntent,
     prng: Arc<dyn PrngProvider>,
 ) -> Result<WipePlan, PolicyError> {
-    // v0.6: PMEM crypto-erase requires ndctl (scheduled for a future release); for now we
-    // set the firmware_erase hint but it will return Unsupported at runtime.
+    // Crypto-erase the DIMMs (ndctl) first, then overwrite the namespace.
     let firmware_erase = Some(scuttle_media::PurgeMethod::PmemCryptoErase);
     let (method, rounds, verify, cert, noblank, rationale) = match intent {
         OperatorIntent::QuickClear | OperatorIntent::ModernRandom => (
             scuttle_methods::random(prng), 1, "final", "json", false,
-            "PMEM overwrite: single-pass PRNG stream. (Crypto-erase requires ndctl; scheduled for a future release.)".into(),
+            "PMEM: ndctl crypto erase, then a single-pass PRNG stream overwrite.".into(),
         ),
         _ => (
             scuttle_methods::dod_522022m(prng), 1, "every", "both", false,
-            "PMEM multi-pass (DoD 5220.22-M 7-pass + every-pass verify). Crypto-erase requires ndctl; scheduled for a future release.".into(),
+            "PMEM: ndctl crypto erase, then DoD 5220.22-M 7-pass + every-pass verify.".into(),
         ),
     };
     Ok(WipePlan {
@@ -364,7 +364,7 @@ fn policy_embedded_flash_overwrite(
     let (method, rounds, verify, cert, noblank, rationale) = match intent {
         OperatorIntent::QuickClear | OperatorIntent::ModernRandom => (
             scuttle_methods::random(prng), 1, "final", "json", false,
-            "Embedded flash overwrite: single-pass PRNG stream. (TRIM + vendor sanitize scheduled for a future release.)".into(),
+            "Embedded flash overwrite: single-pass PRNG stream.".into(),
         ),
         _ => (
             scuttle_methods::dod_522022m(prng), 1, "every", "both", false,
@@ -374,7 +374,13 @@ fn policy_embedded_flash_overwrite(
     Ok(WipePlan {
         method, rounds, verify: verify.into(), certificate: cert.into(),
         noblank, nist_class: media.primary_nist_class(), rationale,
-        firmware_erase: None,
+        // eMMC SANITIZE (when the media offers it) for every intent beyond a
+        // quick clear; it purges blocks the overwrite cannot reach.
+        firmware_erase: match (media.purge_method, intent) {
+            (_, OperatorIntent::QuickClear | OperatorIntent::ModernRandom) => None,
+            (scuttle_media::PurgeMethod::MmcSanitize, _) => Some(scuttle_media::PurgeMethod::MmcSanitize),
+            _ => None,
+        },
     })
 }
 

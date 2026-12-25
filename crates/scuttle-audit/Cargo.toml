@@ -3,6 +3,8 @@ name = "scuttle-audit"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 description = "Layer 7 - Cryptographic audit engine for scuttle (JSON, XML, CSV, HTML, YAML, Merkle, signing)"
 
 [dependencies]

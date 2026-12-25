@@ -46,7 +46,7 @@ of code. Every layer of the architectural manifest has an implementation:
 - **Verification**: static-pattern, PRNG-stream, whole-device hash, spot
   (N% of blocks), block, and statistical (Shannon entropy, chi-square,
   byte frequency) with LBA-range failure mapping.
-- **Audit certificates**: JSON (canonical, deterministic), PDF (A4
+- **Audit certificates**: JSON (sorted keys, deterministic), PDF (A4
   single-page), XML, CSV, HTML (self-contained), YAML. Merkle tree
   construction. Ed25519 signing with key fingerprint binding.
 - **Job scheduler**: sequential, parallel (thread pool with semaphore),
@@ -118,8 +118,8 @@ identity (path, model, serial, WWN, firmware), method, PRNG(s) and seed
 digest, hash algorithm, per-pass results, final verification result,
 performance metrics, and firmware erase notes.
 
-The JSON format uses canonical (sorted-key) serialization for
-determinism. The Ed25519 signature covers the canonical JSON bytes. The
+The JSON format uses sorted-key serialization for
+determinism. The Ed25519 signature covers the sorted-key JSON bytes. The
 key fingerprint (SHA-256 of the Ed25519 public key) is embedded in the
 certificate, enabling third-party verification.
 

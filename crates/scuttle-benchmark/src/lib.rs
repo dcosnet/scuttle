@@ -1,16 +1,12 @@
 //! Layer 16 - Performance Laboratory
 //!
 //! Benchmark framework for PRNG providers and hash functions. Measures
-//! throughput (MB/s) and CPU time, suitable for:
-//!   * Auto-selection of the fastest CSPRNG at
-//!     startup based on the current CPU).
-//!   * CI performance-regression detection (compare against historical
-//!     baselines in `/var/lib/scuttle/bench-history.jsonl`).
-//!   * The CLI `scuttle benchmark` subcommand.
+//! throughput (MB/s) and CPU time, used by:
+//!   * `--prng=auto`, which picks the fastest CSPRNG on the current CPU.
+//!   * The CLI `scuttle benchmark` subcommand; `--history FILE` appends the
+//!     results to a JSONL file for comparing runs over time.
 //!
-//! v0.3 scope: in-process benchmark of all registered PRNGs and hashes.
-//! Historical tracking + JSONL append is wired but the storage path is
-//! optional (no filesystem writes unless the caller asks).
+//! Nothing is written to disk unless the caller asks for a history file.
 
 use std::time::Instant;
 
@@ -59,6 +55,57 @@ pub fn bench_prng(
         duration_sec: dur.as_secs_f64(),
         bytes_generated: generated,
     })
+}
+
+/// Benchmark a PRNG for about `seconds` of wall-clock time.
+pub fn bench_prng_for(
+    provider: &dyn scuttle_prng::PrngProvider,
+    seconds: f64,
+    block_size: usize,
+) -> Result<BenchResult, String> {
+    let mut seed = vec![0u8; provider.min_seed_bytes().max(32)];
+    for (i, b) in seed.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(0x42);
+    }
+    let mut state = provider.init(&seed).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; block_size.max(1)];
+    let limit = std::time::Duration::from_secs_f64(seconds.max(0.01));
+    let start = Instant::now();
+    let mut generated: u64 = 0;
+    while start.elapsed() < limit {
+        state.generate(&mut buf).map_err(|e| e.to_string())?;
+        generated += buf.len() as u64;
+    }
+    let dur = start.elapsed().as_secs_f64();
+    Ok(BenchResult {
+        provider_name: provider.name().into(),
+        throughput_mbps: generated as f64 / (1024.0 * 1024.0) / dur.max(1e-9),
+        duration_sec: dur,
+        bytes_generated: generated,
+    })
+}
+
+/// Benchmark every PRNG for about `seconds` each, fastest first.
+/// With `csprng_only`, providers without the CSPRNG capability are skipped.
+pub fn bench_prngs_for(
+    registry: &scuttle_prng::PrngRegistry,
+    seconds: f64,
+    block_size: usize,
+    csprng_only: bool,
+) -> Vec<BenchResult> {
+    let mut results = Vec::new();
+    for name in registry.list() {
+        let Some(p) = registry.by_name(name) else { continue };
+        if csprng_only && !p.capabilities().contains(&scuttle_prng::caps::CSPRNG) {
+            continue;
+        }
+        match bench_prng_for(p, seconds, block_size) {
+            Ok(r) => results.push(r),
+            Err(e) => log::warn!("bench_prng_for({}) failed: {}", name, e),
+        }
+    }
+    results.sort_by(|a, b| b.throughput_mbps.partial_cmp(&a.throughput_mbps).unwrap_or(std::cmp::Ordering::Equal));
+    results
 }
 
 /// Benchmark all PRNGs in a registry. Returns results sorted by throughput
@@ -183,9 +230,6 @@ pub fn append_history(
     }
     Ok(())
 }
-
-// Lightweight serde_json dependency for history serialization.
-extern crate serde_json;
 
 #[cfg(test)]
 mod tests {

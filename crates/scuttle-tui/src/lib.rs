@@ -29,7 +29,7 @@
 //!  ┌──────────────────────────────────────────────────────────────────────────┐
 //!  │                                                                          │
 //!  │                      Scuttle  —  Secure Disk Sanitization                  │
-//!  │                  (scuttle v1.0.0  •  dcos.net  •  J.Anderson)            │
+//!  │                  (scuttle v1.1.0  •  dcos.net  •  J.Anderson)            │
 //!  │                                                                          │
 //!  └──────────────────────────────────────────────────────────────────────────┘
 //!
@@ -62,6 +62,7 @@
 
 use std::io::{self, Stdout, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -86,7 +87,7 @@ use scuttle_devices::{format_size, NwipeDevice};
 use scuttle_hash::{Blake2b, Blake3, HashProvider, Sha256, Sha512};
 use scuttle_media::classify as classify_media;
 use scuttle_methods::{by_name as method_by_name, MethodSpec};
-use scuttle_prng::{ChaCha20Prng, PrngProvider, PrngRegistry};
+use scuttle_prng::{PrngProvider, PrngRegistry};
 use scuttle_profiles::{by_name as profile_by_name, list as list_profiles, ResolvedProfile};
 use scuttle_verify::VerifyLevel;
 
@@ -103,7 +104,7 @@ const WEBSITE: &str = "dcos.net";
 /// Application banner title.
 const BANNER_TITLE: &str = "Scuttle   —   Secure Disk Sanitization";
 
-/// The 10 legacy wipe methods, presented in their canonical order.
+/// The 10 legacy wipe methods, presented in their standard order.
 const METHODS: &[&str] = &[
     "Fill With Zeros",
     "Fill With Ones",
@@ -117,7 +118,7 @@ const METHODS: &[&str] = &[
     "BMB21-2019",
 ];
 
-/// Map a UI method index (into `METHODS`) to the canonical scuttle method key.
+/// Map a UI method index (into `METHODS`) to the scuttle method key.
 const METHOD_KEYS: &[&str] = &[
     "zero", "one", "random", "dod", "dodshort", "gutmann",
     "ops2", "is5enh", "schneier", "bmb",
@@ -135,7 +136,7 @@ const HASHES: &[&str] = &["SHA-256", "SHA-512", "BLAKE2b-512", "BLAKE3-256"];
 /// The 3 verification levels.
 const VERIFY_LEVELS: &[&str] = &["None", "Final pass", "Every pass"];
 
-/// Map a verify-level UI index into the canonical scuttle string.
+/// Map a verify-level UI index into the scuttle string.
 const VERIFY_KEYS: &[&str] = &["none", "final", "every"];
 
 /// The 9 certificate format choices.
@@ -143,7 +144,7 @@ const CERT_FORMATS: &[&str] = &[
     "None", "JSON", "PDF", "XML", "CSV", "HTML", "YAML", "Both (JSON+PDF)", "All (6 formats)",
 ];
 
-/// Map a certificate-format UI index into the canonical scuttle string.
+/// Map a certificate-format UI index into the scuttle string.
 const CERT_KEYS: &[&str] = &["none", "json", "pdf", "xml", "csv", "html", "yaml", "both", "all"];
 
 // ---------------------------------------------------------------------------
@@ -236,6 +237,12 @@ struct JobProgress {
     duration_sec: f64,
     /// Final average bandwidth in MiB/s.
     avg_bandwidth_mbps: f64,
+    /// "write" or "verify" while a block wipe runs; "fill"/"verify" for free space.
+    phase: &'static str,
+    /// When the current pass/phase began (for the throughput figure).
+    phase_started: Option<Instant>,
+    /// The job stopped on Ctrl-C or a signal.
+    aborted: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -260,6 +267,11 @@ pub struct Tui {
     screen: Screen,
     status_msg: String,
     should_quit: bool,
+    /// Raised by Ctrl-C (or SIGINT/SIGTERM/SIGHUP) to stop the running wipe.
+    cancel: Arc<AtomicBool>,
+    /// Power off after leaving the TUI (the "poweroff" option, after a
+    /// completed wipe).
+    poweroff_on_exit: bool,
     /// Set when the operator has acknowledged the data-destroy confirmation modal.
     confirmed: bool,
     /// Shared progress handle — read by the UI thread, written by the worker.
@@ -268,8 +280,6 @@ pub struct Tui {
     prng_list: Vec<&'static str>,
     /// Cached profile names (with a leading "(none)" sentinel).
     profile_list: Vec<String>,
-    /// Last error message shown in the Result screen (separate from job errors).
-    last_error: Option<String>,
 }
 
 impl Tui {
@@ -287,9 +297,7 @@ impl Tui {
         // must explicitly opt in before a wipe will start (same gate as the CLI).
         let options = vec![
             OptionToggle::new("poweroff",   "Power off on completion",
-                "Power off the system when the wipe finishes (legacy --autopoweroff; no-op in scuttle)", false),
-            OptionToggle::new("idle",       "Wipe when idle",
-                "Start wiping automatically when the system goes idle (legacy --autonuke)", false),
+                "Power off the system after a completed wipe, once the TUI exits (legacy --autopoweroff)", false),
             OptionToggle::new("round",      "Round verification",
                 "Verify every pass (equivalent to --verify every)", true),
             OptionToggle::new("final",      "Final verification",
@@ -332,11 +340,13 @@ impl Tui {
             status_msg: format!("scuttle v{} — author: {} — {}",
                 env!("CARGO_PKG_VERSION"), AUTHOR, WEBSITE),
             should_quit: false,
+            cancel: scuttle_core::signals::install()
+                .unwrap_or_else(|_| Arc::new(AtomicBool::new(false))),
+            poweroff_on_exit: false,
             confirmed: false,
             progress: Arc::new(Mutex::new(JobProgress::default())),
             prng_list,
             profile_list,
-            last_error: None,
         })
     }
 
@@ -362,14 +372,28 @@ impl Tui {
                 }
             }
 
+            // A signal that arrives while no wipe runs ends the TUI.
+            if self.screen != Screen::Wiping && self.cancel.load(Ordering::Relaxed) {
+                self.should_quit = true;
+            }
+
             // If we're on the Wiping screen, check whether the worker has finished.
             if self.screen == Screen::Wiping {
-                let done = {
+                let (done, success, aborted) = {
                     let p = self.progress.lock().unwrap();
-                    p.finished
+                    (p.finished, p.success, p.aborted)
                 };
                 if done {
                     self.screen = Screen::Result;
+                    self.cancel.store(false, Ordering::Relaxed);
+                    if success && self.option_on("beep") {
+                        print!("\x07");
+                        let _ = io::stdout().flush();
+                    }
+                    if success && !aborted && self.option_on("poweroff") {
+                        self.poweroff_on_exit = true;
+                        self.should_quit = true;
+                    }
                 }
             }
         }
@@ -381,18 +405,18 @@ impl Tui {
     // -----------------------------------------------------------------------
 
     fn handle_key(&mut self, key: KeyEvent) {
-        // Global keys (work on every screen unless we're mid-modal)
+        let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
         if self.screen == Screen::Wiping {
-            // Only allow Ctrl-C / q (which become "abort request" semantics)
-            match key.code {
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.status_msg = "Interrupt requested — finishing current pass...".into();
-                    // Note: scuttle's wipe engine does not yet expose a cancel
-                    // handle (scheduled for a future release), so this is
-                    // advisory. The worker will exit naturally after the pass.
-                }
-                _ => {}
+            // Ctrl-C stops the wipe at the next block; the worker then writes
+            // an "aborted" certificate. Other keys are ignored mid-wipe.
+            if ctrl_c {
+                self.cancel.store(true, Ordering::Relaxed);
+                self.status_msg = "Interrupt requested: stopping after the current block...".into();
             }
+            return;
+        }
+        if ctrl_c {
+            self.should_quit = true;
             return;
         }
 
@@ -873,14 +897,16 @@ impl Tui {
         }
 
         self.screen = Screen::Wiping;
-        self.status_msg = "Wiping... press Ctrl-C to request an interrupt.".into();
+        self.status_msg = "Wiping... press Ctrl-C to stop after the current block.".into();
+        self.cancel.store(false, Ordering::Relaxed);
 
         let progress = self.progress.clone();
+        let cancel = self.cancel.clone();
         std::thread::spawn(move || {
             run_wipe_job_on_thread(
                 targets, method_key, prng_name, profile_name,
                 verify_str, cert_str, noblank, quiet, freespace_only,
-                rounds, io_block, hash_idx, progress,
+                rounds, io_block, hash_idx, progress, cancel,
             );
         });
     }
@@ -903,6 +929,19 @@ pub fn run_tui() -> Result<(), TuiError> {
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend).map_err(|e| TuiError::Terminal(e.to_string()))?;
     tui.run(&mut terminal)?;
+    let poweroff = tui.poweroff_on_exit;
+    // Dropping the Tui restores the terminal before anything else prints.
+    drop(tui);
+    if poweroff {
+        eprintln!("scuttle: wipe complete; powering off");
+        let status = std::process::Command::new("poweroff").status()
+            .or_else(|_| std::process::Command::new("shutdown").args(["-P", "now"]).status());
+        match status {
+            Ok(s) if s.success() => {}
+            Ok(s) => eprintln!("scuttle: poweroff exited with {s}"),
+            Err(e) => eprintln!("scuttle: could not run poweroff: {e}"),
+        }
+    }
     Ok(())
 }
 
@@ -1211,7 +1250,17 @@ fn draw_commands(f: &mut Frame, area: Rect, tui: &Tui) {
 
 fn draw_status(f: &mut Frame, area: Rect, tui: &Tui) {
     let style = Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD);
-    let line = Line::from(vec![Span::styled(format!(" {} ", tui.status_msg), style)]);
+    // On the Options list the highlighted option's help line is shown
+    // after the status message.
+    let help = if tui.screen == Screen::Main && tui.focus == Focus::Options {
+        tui.options.get(tui.cursor).map(|o| o.help).unwrap_or("")
+    } else { "" };
+    let text = if help.is_empty() {
+        format!(" {} ", tui.status_msg)
+    } else {
+        format!(" {}  |  {} ", tui.status_msg, help)
+    };
+    let line = Line::from(vec![Span::styled(text, style)]);
     f.render_widget(Paragraph::new(line), area);
 }
 
@@ -1375,7 +1424,7 @@ fn draw_wiping(f: &mut Frame, progress: &Arc<Mutex<JobProgress>>) {
         Line::raw(""),
         Line::from(vec![
             Span::raw("  Pass:    "),
-            Span::styled(format!("{} / {}", p.pass_index, p.pass_total),
+            Span::styled(format!("{} / {}  ({})", p.pass_index, p.pass_total, p.phase),
                 Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
         ]),
         Line::from(vec![
@@ -1410,7 +1459,11 @@ fn draw_wiping(f: &mut Frame, progress: &Arc<Mutex<JobProgress>>) {
             Span::styled(format!("{:>6.1}s", eta), Style::default().fg(Color::Cyan)),
         ]),
         Line::raw(""),
-        Line::styled("  Press Ctrl-C to request an interrupt (finishes the current pass).",
+        Line::styled(if p.aborted || p.pass_label.starts_with("stopping") {
+                "  Stopping after the current block...".to_string()
+            } else {
+                "  Press Ctrl-C to stop after the current block (an \"aborted\" certificate is written).".to_string()
+            },
             Style::default().fg(Color::DarkGray)),
     ];
     f.render_widget(Paragraph::new(lines), inner);
@@ -1420,7 +1473,9 @@ fn draw_result(f: &mut Frame, progress: &Arc<Mutex<JobProgress>>, tui: &Tui) {
     let area = centered_rect(80, 70, f.area());
     f.render_widget(Clear, area);
     let p = progress.lock().unwrap().clone();
-    let (title, title_color) = if p.success {
+    let (title, title_color) = if p.aborted {
+        ("  Wipe Interrupted  ", Color::Yellow)
+    } else if p.success {
         ("  ✓  Wipe Complete  ", Color::Green)
     } else if p.error.is_some() {
         ("  ✗  Wipe Failed  ", Color::Red)
@@ -1484,11 +1539,7 @@ fn draw_result(f: &mut Frame, progress: &Arc<Mutex<JobProgress>>, tui: &Tui) {
 
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
 
-    // If a beep was requested, ring the bell.
-    if p.success && tui.option_on("beep") {
-        print!("\x07");
-        let _ = io::stdout().flush();
-    }
+    let _ = tui;
 }
 
 // ---------------------------------------------------------------------------
@@ -1557,10 +1608,11 @@ fn run_wipe_job_on_thread(
     io_block: usize,
     hash_idx: usize,
     progress: Arc<Mutex<JobProgress>>,
+    cancel: Arc<AtomicBool>,
 ) {
     // Build the PRNG Arc<dyn PrngProvider> from the UI name.
     let prng: Arc<dyn PrngProvider> = arc_for_prng_name(prng_name)
-        .unwrap_or_else(|_| Arc::new(ChaCha20Prng));
+        .unwrap_or_else(|_| scuttle_prng::default_provider());
 
     // Build the hash.
     let hash: Box<dyn HashProvider> = match hash_idx {
@@ -1578,21 +1630,26 @@ fn run_wipe_job_on_thread(
         _ => VerifyLevel::FinalPass,
     };
 
-    // The progress callback — called by the wipe engine on every pass.
+    // The progress callback, called by the engines after every block.
     let progress_cb = progress.clone();
-    let on_progress: scuttle_core::ProgressCb = Arc::new(move |pi: usize, pt: usize, bd: u64, bt: u64| {
-        let mut p = progress_cb.lock().unwrap();
-        p.pass_index = pi;
-        p.pass_total = pt;
-        p.bytes_done = bd;
-        p.bytes_total = bt;
-        if p.started_at.is_none() { p.started_at = Some(Instant::now()); }
-        let elapsed = p.started_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
-        if elapsed > 0.0 {
-            p.throughput_mbps = (bd as f64 / (1024.0 * 1024.0)) / elapsed;
-        }
-        p.pass_label = format!("pass {}/{}", pi, pt);
-    });
+    let on_progress: Arc<dyn Fn(usize, usize, &'static str, u64, u64) + Send + Sync> =
+        Arc::new(move |pi, pt, phase, bd, bt| {
+            let mut p = progress_cb.lock().unwrap();
+            if p.pass_index != pi || p.phase != phase || p.phase_started.is_none() {
+                p.phase_started = Some(Instant::now());
+            }
+            p.pass_index = pi;
+            p.pass_total = pt;
+            p.phase = phase;
+            p.bytes_done = bd;
+            p.bytes_total = bt;
+            if p.started_at.is_none() { p.started_at = Some(Instant::now()); }
+            let elapsed = p.phase_started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+            if elapsed > 0.0 {
+                p.throughput_mbps = (bd as f64 / (1024.0 * 1024.0)) / elapsed;
+            }
+            p.pass_label = format!("pass {pi}/{pt} {phase}");
+        });
 
     // Iterate over each selected target sequentially.
     let mut all_ok = true;
@@ -1610,17 +1667,23 @@ fn run_wipe_job_on_thread(
         let result: Result<(AuditRecord, Vec<String>), String> = if freespace_only {
             run_freespace(dev, &method_key.to_string(), &profile_name,
                 prng.clone(), hash.as_ref(), verify_level, rounds, io_block,
-                noblank, quiet, &cert_str, on_progress.clone())
+                &cert_str, on_progress.clone(), cancel.clone())
         } else {
             run_block_wipe(dev, &method_key.to_string(), &profile_name,
                 prng.clone(), hash.as_ref(), verify_level, rounds, io_block,
-                noblank, quiet, &cert_str, on_progress.clone())
+                noblank, quiet, &cert_str, on_progress.clone(), cancel.clone())
         };
 
         match result {
             Ok((audit, paths)) => {
+                let stop = audit.result == "aborted";
+                if audit.result != "success" { all_ok = false; }
                 last_audit = Some(audit);
                 cert_paths.extend(paths);
+                if stop {
+                    // Do not start the next target after an interrupt.
+                    break;
+                }
             }
             Err(e) => {
                 all_ok = false;
@@ -1651,6 +1714,7 @@ fn run_wipe_job_on_thread(
     // Finalize the shared progress.
     {
         let mut p = progress.lock().unwrap();
+        p.aborted = result_str == "aborted";
         p.finished = true;
         p.success = all_ok;
         p.error = last_error;
@@ -1676,7 +1740,8 @@ fn run_block_wipe(
     noblank: bool,
     quiet: bool,
     cert_str: &str,
-    on_progress: scuttle_core::ProgressCb,
+    on_progress: Arc<dyn Fn(usize, usize, &'static str, u64, u64) + Send + Sync>,
+    cancel: Arc<AtomicBool>,
 ) -> Result<(AuditRecord, Vec<String>), String> {
     let path = PathBuf::from(&dev.path);
 
@@ -1690,7 +1755,15 @@ fn run_block_wipe(
         dev.clone()
     };
 
-    let media = classify_media(&dev).map_err(|e| format!("media classify error: {e}"))?;
+    // Ask the drive what it supports, so the policy engine can pick a
+    // firmware erase where one is available.
+    let mut dev_for_run = dev_for_run;
+    if dev.bus != scuttle_devices::Bus::Loop {
+        for n in scuttle_firmware::probe_capabilities(&mut dev_for_run) {
+            log::info!("capability probe: {n}");
+        }
+    }
+    let media = classify_media(&dev_for_run).map_err(|e| format!("media classify error: {e}"))?;
 
     // Resolve the MethodSpec: profile wins if set; else method+prng.
     let (method_spec, mut eff_rounds, mut eff_verify, mut eff_cert, mut eff_noblank, firmware_erase):
@@ -1736,13 +1809,35 @@ fn run_block_wipe(
         eff_cert = cert_str.to_string();
     }
 
+    // Profile constraints (modern profiles).
+    let mut abort_on_verify_failure = false;
+    if let Some(p) = profile_name.as_deref().and_then(|n| profile_by_name(n).ok()).filter(|p| p.is_modern) {
+        let c = &p.constraints;
+        eff_rounds = c.rounds_for(method_spec.passes.len(), eff_rounds);
+        abort_on_verify_failure = c.abort_on_verify_failure();
+        if c.require_secure_erase_capable() && firmware_erase.is_none() {
+            return Err(format!("profile '{}' requires a firmware secure erase; {} offers none", p.name, dev.path));
+        }
+        if c.require_signed_certificate() {
+            return Err(format!(
+                "profile '{}' requires a signed certificate; run it from the command line with a key: \
+                 scuttle wipe {} --profile {} --sign-ed25519-key|--sign-gpg-key|--sign-x509-cert ...",
+                p.name, dev.path, profile_name.as_deref().unwrap_or("")));
+        }
+    }
+
     let opts = scuttle_core::JobOptions {
         io_block,
         verify: eff_verify,
         noblank: eff_noblank,
         rounds: eff_rounds,
-        on_progress: Some(on_progress),
+        abort_on_verify_failure,
+        on_progress: Some(Arc::new(move |p: &scuttle_core::Progress| {
+            on_progress(p.pass_index, p.pass_total, p.phase.as_str(), p.bytes_done, p.bytes_total)
+        })),
         firmware_erase,
+        cancel: Some(cancel),
+        ..Default::default()
     };
 
     let _prng_reg = PrngRegistry::default();
@@ -1765,13 +1860,12 @@ fn run_freespace(
     profile_name: &Option<String>,
     prng: Arc<dyn PrngProvider>,
     hash: &dyn HashProvider,
-    _verify_level: VerifyLevel,
+    verify_level: VerifyLevel,
     rounds: u32,
     io_block: usize,
-    noblank: bool,
-    _quiet: bool,
     cert_str: &str,
-    _on_progress: scuttle_core::ProgressCb,
+    on_progress: Arc<dyn Fn(usize, usize, &'static str, u64, u64) + Send + Sync>,
+    cancel: Arc<AtomicBool>,
 ) -> Result<(AuditRecord, Vec<String>), String> {
     use scuttle_freespace::{FreespaceOptions, run as fs_run};
 
@@ -1785,23 +1879,19 @@ fn run_freespace(
 
     let opts = FreespaceOptions {
         io_block,
-        verify: scuttle_verify::VerifyLevel::None, // freespace mode doesn't support verify in v1.0
+        verify: verify_level,
         rounds: rounds.max(1),
         max_file_size: 1024 * 1024 * 1024, // 1 GiB
-        on_progress: Some(Arc::new(|bd: u64, bt: u64| {
-            // Best-effort: we can't easily bridge the freespace progress signature
-            // to the block-wipe progress signature without an adapter; this callback
-            // at least ensures the engine doesn't deadlock waiting on us.
-            let _ = (bd, bt);
-        })),
+        on_progress: Some(Arc::new(move |pi, pt, bd, bt| on_progress(pi, pt, "fill", bd, bt))),
         temp_dir: None,
+        max_total_bytes: None,
+        cancel: Some(cancel),
     };
 
     let path = PathBuf::from(&dev.path);
     let outcome = fs_run(&path, &method, hash, &opts)
         .map_err(|e| format!("freespace wipe error: {e}"))?;
 
-    let _ = noblank; // not applicable in freespace mode
     let eff_cert = if cert_str.is_empty() { "json" } else { cert_str };
     let paths = write_certificates(&outcome.audit, &dev.path,
         &format!("freespace-{}", method.label.to_lowercase().replace(' ', "-").replace('/', "-")),
@@ -1821,7 +1911,7 @@ fn write_certificates(audit: &AuditRecord, dev_path: &str, method_slug: &str, ce
 
     let write_json = |paths: &mut Vec<String>| -> Result<(), String> {
         let path = format!("{}.json", stem);
-        let json = audit.to_canonical_json().map_err(|e| e.to_string())?;
+        let json = audit.to_sorted_json().map_err(|e| e.to_string())?;
         std::fs::write(&path, json).map_err(|e| e.to_string())?;
         paths.push(path);
         Ok(())
@@ -1886,21 +1976,7 @@ fn write_certificates(audit: &AuditRecord, dev_path: &str, method_slug: &str, ce
 
 /// Build an `Arc<dyn PrngProvider>` from a UI-displayed PRNG name.
 fn arc_for_prng_name(name: &str) -> Result<Arc<dyn PrngProvider>, String> {
-    Ok(match name.to_ascii_lowercase().as_str() {
-        "chacha20 (csprng)" | "chacha20" => Arc::new(ChaCha20Prng),
-        "aes-256-ctr (csprng)" | "aes-256-ctr" | "aes_ctr_prng" | "aes-ctr" => Arc::new(scuttle_prng::AesCtrPrng),
-        "isaac-64 (csprng)" | "isaac-64" | "isaac64" | "isaac" => Arc::new(scuttle_prng::Isaac64Prng),
-        "mersenne twister" | "mersenne" | "twister" | "mt19937" => Arc::new(scuttle_prng::Mt19937Prng),
-        "xoroshiro-256" | "xoroshiro256_prng" => Arc::new(scuttle_prng::Xoroshiro256Prng),
-        "splitmix64" => Arc::new(scuttle_prng::SplitMix64Prng),
-        "lagged fibonacci" | "add_lagg_fibonacci_prng" | "alfg" => Arc::new(scuttle_prng::AlfgPrng),
-        "blake3-xof (csprng)" | "blake3-xof" | "blake3_xof" => Arc::new(scuttle_prng::Blake3XofPrng),
-        "xchacha20 (csprng)" | "xchacha20" => Arc::new(scuttle_prng::XChaCha20Prng),
-        "shake128 (csprng)" | "shake128" => Arc::new(scuttle_prng::Shake128Prng),
-        "shake256 (csprng)" | "shake256" => Arc::new(scuttle_prng::Shake256Prng),
-        "salsa20 (csprng)" | "salsa20" => Arc::new(scuttle_prng::Salsa20Prng),
-        other => return Err(format!("unknown PRNG name '{other}'")),
-    })
+    scuttle_prng::arc_by_name(name).ok_or_else(|| format!("unknown PRNG name '{name}'"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1916,7 +1992,7 @@ mod tests {
         assert_eq!(METHODS.len(), METHOD_KEYS.len());
         for (m, k) in METHODS.iter().zip(METHOD_KEYS.iter()) {
             // Each key must resolve via the methods crate.
-            let prng: Arc<dyn PrngProvider> = Arc::new(ChaCha20Prng);
+            let prng: Arc<dyn PrngProvider> = Arc::new(scuttle_prng::ChaCha20Prng);
             assert!(method_by_name(k, prng).is_some(), "method key {k} ({m}) should resolve");
         }
     }
@@ -1977,11 +2053,13 @@ mod tests {
 
     #[test]
     fn paranoid_profile_syncs_to_expected_values() {
-        // The paranoid profile should have verify=every, cert=both, rounds>=3.
+        // Paranoid: verify=every, cert=both, and at least 3 passes in total
+        // (enforced at plan time through constraints.minimum_passes).
         let p = profile_by_name("paranoid").expect("paranoid profile should exist");
         assert_eq!(p.verify, "every");
         assert_eq!(p.certificate, "both");
-        assert!(p.rounds >= 3, "paranoid rounds should be >= 3, got {}", p.rounds);
+        assert!(p.constraints.minimum_passes.unwrap_or(1) >= 3);
+        assert_eq!(p.constraints.rounds_for(1, p.rounds), 3);
     }
 
     #[test]

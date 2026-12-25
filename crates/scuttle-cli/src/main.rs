@@ -1,6 +1,6 @@
 //! Layer 13 - scuttle CLI
 //!
-//! Subcommands per `docs/MANIFEST.md` §15 v0.2:
+//! Subcommands:
 //!   * `list`       — enumerate block devices and print a table.
 //!   * `inspect`    — print a detailed descriptor + media classification.
 //!   * `profiles`   — list all available legacy profiles.
@@ -42,9 +42,13 @@ struct Cli {
     verbose: u8,
 
     /// Enable legacy compat mode (auto-set when invoked as `nwipe`).
-    /// Accepts all upstream --foo flags with deprecation warnings.
+    /// Accepts the nwipe flags with their nwipe meaning.
     #[arg(long, global = true)]
     legacy: bool,
+
+    /// Write log messages to FILE instead of stderr (legacy: -l/--logfile).
+    #[arg(short = 'l', long, global = true)]
+    logfile: Option<PathBuf>,
 
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -71,6 +75,51 @@ enum Cmd {
         bytes: u64,
         #[arg(long, default_value_t = 64 * 1024)]
         block: usize,
+        /// Append the results to this JSONL file (one line per provider).
+        #[arg(long)]
+        history: Option<PathBuf>,
+    },
+    /// Generate an Ed25519 signing key: OUT (raw seed, mode 0600) and
+    /// OUT.pub (raw public key, for verify-sig --ed25519-pub).
+    Keygen {
+        out: PathBuf,
+    },
+    /// Sign a certificate file (e.g. the JSON audit certificate). Writes
+    /// `<file>.sig.json` next to it. Pick one key source.
+    Sign {
+        file: PathBuf,
+        /// Ed25519 key: a file holding the raw 32-byte seed.
+        #[arg(long, conflicts_with_all = ["gpg_key", "x509_cert"])]
+        ed25519_key: Option<PathBuf>,
+        /// OpenPGP: key ID/fingerprint/user ID for `gpg --local-user`
+        /// ("default" uses gpg's default key).
+        #[arg(long, conflicts_with = "x509_cert")]
+        gpg_key: Option<String>,
+        /// X.509: signer certificate (PEM); needs --x509-key.
+        #[arg(long, requires = "x509_key")]
+        x509_cert: Option<PathBuf>,
+        /// X.509: private key (PEM) for --x509-cert.
+        #[arg(long)]
+        x509_key: Option<PathBuf>,
+        /// GnuPG home directory.
+        #[arg(long)]
+        gpg_homedir: Option<PathBuf>,
+    },
+    /// Verify a `<file>.sig.json` signature against the file.
+    VerifySig {
+        file: PathBuf,
+        /// Signature file (default: <file>.sig.json).
+        #[arg(long)]
+        sig: Option<PathBuf>,
+        /// Ed25519 public key: a file holding the raw 32 bytes.
+        #[arg(long)]
+        ed25519_pub: Option<PathBuf>,
+        /// X.509 trust anchor (PEM) the signer certificate must chain to.
+        #[arg(long)]
+        ca: Option<PathBuf>,
+        /// GnuPG home directory holding the signer's public key.
+        #[arg(long)]
+        gpg_homedir: Option<PathBuf>,
     },
     /// Read SMART data from a device.
     Smart {
@@ -84,6 +133,12 @@ enum Cmd {
     /// Run a batch wipe from a YAML/JSON spec file.
     Batch {
         spec: PathBuf,
+        /// Required when any job targets a real block device.
+        #[arg(long)]
+        i_know_this_destroys_data: bool,
+        /// Allow jobs on mounted devices.
+        #[arg(long)]
+        force: bool,
     },
     /// Start the JSON API server on a Unix-domain socket.
     Serve {
@@ -115,10 +170,30 @@ enum TpmAction {
         #[arg(long, default_value = "sha256")]
         bank: String,
     },
-    /// Erase a TPM-sealed key (crypto-erase).
-    Erase {
+    /// Seal a new random 64-byte volume key in the TPM.
+    Seal {
+        /// SHA-256 PCRs to bind the key to, e.g. 0,7 (none if omitted).
+        #[arg(long, value_delimiter = ',')]
+        pcrs: Vec<u32>,
+        /// Persistent handle (default: first free from 0x81010001).
         #[arg(long)]
         handle: Option<String>,
+    },
+    /// Write a sealed key to stdout (for cryptsetup --key-file=-).
+    Unseal {
+        #[arg(long)]
+        handle: String,
+        /// The PCRs the key was sealed with.
+        #[arg(long, value_delimiter = ',')]
+        pcrs: Vec<u32>,
+    },
+    /// Evict a TPM-sealed key: a crypto erase of data encrypted with it.
+    Erase {
+        #[arg(long)]
+        handle: String,
+        /// Required: the key cannot be recovered afterwards.
+        #[arg(long)]
+        i_know_this_destroys_data: bool,
     },
 }
 
@@ -191,36 +266,53 @@ struct WipeArgs {
     #[arg(long, default_value_t = 1024)]
     max_file_mib: u64,
 
-    // ----- Legacy-compatible flags (v0.2 compatibility shim) -----
-    // All of these are accepted but emit a deprecation warning and map to
-    // the new interface. They are silently ignored if their effect is
-    // already covered by another flag.
+    /// Sign the JSON certificate with this Ed25519 key (raw 32-byte seed file).
+    #[arg(long, conflicts_with_all = ["sign_gpg_key", "sign_x509_cert"])]
+    sign_ed25519_key: Option<PathBuf>,
 
-    /// Legacy: --autonuke (no-op; scuttle wipe is always non-interactive).
+    /// Sign the JSON certificate with gpg (key ID / fingerprint, or "default").
+    #[arg(long, conflicts_with = "sign_x509_cert")]
+    sign_gpg_key: Option<String>,
+
+    /// Sign the JSON certificate as X.509 CMS with this certificate (PEM).
+    #[arg(long, requires = "sign_x509_key")]
+    sign_x509_cert: Option<PathBuf>,
+
+    /// Private key (PEM) for --sign-x509-cert.
+    #[arg(long)]
+    sign_x509_key: Option<PathBuf>,
+
+    // ----- Legacy-compatible flags -----
+    // Accepted for command-line compatibility; each one is wired to the
+    // matching behaviour below (see cmd_wipe).
+
+    /// Legacy: --autonuke. Accepted: `scuttle wipe` never prompts.
     #[arg(long)]
     autonuke: bool,
 
-    /// Legacy: --autopoweroff (no-op; scuttle does not power off).
+    /// Power the system off after the wipe completes (legacy --autopoweroff).
     #[arg(long)]
     autopoweroff: bool,
 
-    /// Legacy: --force (no-op; scuttle wipe requires --i-know-this-destroys-data).
+    /// Allow wiping a device that is mounted or holds a mounted partition.
     #[arg(long)]
     force: bool,
 
-    /// Legacy: --nogui (no-op; scuttle has no GUI yet).
+    /// Legacy: --nogui. Accepted: `scuttle wipe` is text-only; the
+    /// interactive interface is `scuttle tui`.
     #[arg(long)]
     nogui: bool,
 
-    /// Legacy: --nousb (skips USB devices during enumeration; scheduled for a future release).
+    /// Refuse to wipe USB-attached devices.
     #[arg(long)]
     nousb: bool,
 
-    /// Legacy: --nowait (no-op; scuttle always exits after wipe).
+    /// Legacy: --nowait. Accepted: scuttle exits as soon as the wipe ends.
     #[arg(long)]
     nowait: bool,
 
-    /// Legacy: --nosignals (no-op; signal handling scheduled for a future release).
+    /// Do not install SIGINT/SIGTERM/SIGHUP handlers: the default signal
+    /// action ends the process immediately, without an "aborted" certificate.
     #[arg(long)]
     nosignals: bool,
 
@@ -232,72 +324,69 @@ struct WipeArgs {
     #[arg(long)]
     verbose_legacy: bool,
 
-    /// Legacy: --sync=NUM (sync rate; not used in v0.2 — scuttle uses per-pass fdatasync).
+    /// fdatasync every NUM blocks (0 = once per pass, the default).
     #[arg(long)]
-    sync: Option<String>,
+    sync: Option<u64>,
 
-    /// Legacy: --logfile=FILE (write logs to FILE instead of stderr).
-    #[arg(short = 'l', long)]
-    logfile: Option<PathBuf>,
-
-    /// Legacy: --PDFreportpath=PATH (directory for PDF reports; same as --out for PDF).
-    /// Note: upstream's `-P` short flag conflicts with our `--prng`, so only
-    /// the long form is accepted.
+    /// Legacy: --PDFreportpath=PATH (directory for PDF reports, or `noPDF`).
+    /// Only the long form is accepted: `-P` is not used by scuttle.
     #[arg(long = "PDFreportpath", alias = "pdfreportpath")]
     pdf_report_path: Option<PathBuf>,
 
-    /// Legacy: --exclude=DEVICES (comma-separated list of devices to skip).
+    /// Comma-separated devices to refuse (by path or name, e.g. sda,/dev/sdb).
     #[arg(short = 'e', long)]
     exclude: Option<String>,
 
-    /// Legacy: --pdftag (enables a host-id tag on the PDF).
+    /// Print a host identification tag on PDF certificates.
     #[arg(long)]
     pdftag: bool,
 
-    /// Legacy: --pdfduplex (insert blank pages between sections).
+    /// Add a blank back page to PDF certificates for double-sided printing.
     #[arg(long)]
     pdfduplex: bool,
 
-    /// Legacy: --directio (force O_DIRECT; scheduled for a future release — scheduled for a future release Layer 8).
-    #[arg(long)]
+    /// Open the device with O_DIRECT (bypass the page cache).
+    #[arg(long, conflicts_with = "cachedio")]
     directio: bool,
 
-    /// Legacy: --cachedio (force cached I/O; the default in v0.2).
+    /// Use cached (buffered) I/O, the default.
     #[arg(long)]
     cachedio: bool,
 
-    /// Legacy: --reverse (reverse I/O direction; scheduled for a future release).
-    #[arg(long)]
+    /// Write and verify from the last block to the first.
+    #[arg(long, conflicts_with = "scatter")]
     reverse: bool,
 
-    /// Legacy: --scatter (random I/O order; scheduled for a future release).
+    /// Write and verify blocks in a seeded random order.
     #[arg(long)]
     scatter: bool,
 
-    /// Legacy: --no-retry-on-io-errors (do not retry on I/O errors).
+    /// Do not retry a block whose read or write fails (default: 2 retries).
     #[arg(long)]
     no_retry_on_io_errors: bool,
 
-    /// Legacy: --no-abort-on-block-errors (continue past block errors).
+    /// Keep going past blocks that fail after the retries; they are listed
+    /// in the certificate and the result is "failure".
     #[arg(long)]
     no_abort_on_block_errors: bool,
 
-    /// Legacy: --prng-benchmark (run PRNG benchmark and exit).
+    /// Benchmark the PRNGs and exit.
     #[arg(long)]
     prng_benchmark: bool,
 
-    /// Legacy: --prng-bench-seconds=N.
+    /// Seconds per PRNG for --prng-benchmark and --prng=auto (default 1.0
+    /// and 0.25).
     #[arg(long)]
     prng_bench_seconds: Option<f64>,
 }
 
 fn method_value_parser(s: &str) -> Result<String, String> {
-    // Accept both the canonical scuttle names and the legacy aliases.
-    let canonical = match s.to_ascii_lowercase().as_str() {
-        // Canonical names.
+    // Accept both the scuttle names and the legacy aliases.
+    let name = match s.to_ascii_lowercase().as_str() {
+        // Scuttle names.
         "zero" | "one" | "random" | "dod" | "dodshort" | "gutmann"
         | "ops2" | "is5enh" | "schneier" | "bmb" => s.to_string(),
-        // Legacy aliases (mapped to canonical).
+        // Legacy aliases (mapped to scuttle names).
         "dod522022m" => "dod".into(),
         "dod3pass"   => "dodshort".into(),
         "quick"      => "zero".into(),
@@ -307,7 +396,7 @@ fn method_value_parser(s: &str) -> Result<String, String> {
             "unknown method '{other}'; choices: zero, one, random, dod, dodshort, gutmann, ops2, is5enh, schneier, bmb (legacy aliases: dod522022m, dod3pass, quick, prng, stream, bruce7)"
         )),
     };
-    Ok(canonical)
+    Ok(name)
 }
 
 /// In legacy mode, the user invokes `nwipe [opts] [devices]` with no subcommand.
@@ -375,9 +464,15 @@ fn main() -> Result<()> {
         2 => "debug",
         _ => "trace",
     };
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level))
-        .format_timestamp(None)
-        .init();
+    let mut logger = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level));
+    if let Some(path) = &cli.logfile {
+        let f = std::fs::OpenOptions::new().create(true).append(true).open(path)
+            .with_context(|| format!("opening log file {}", path.display()))?;
+        logger.target(env_logger::Target::Pipe(Box::new(f))).format_timestamp_secs();
+    } else {
+        logger.format_timestamp(None);
+    }
+    logger.init();
 
     if cli.legacy {
         eprintln!("scuttle: legacy compatibility mode enabled (invoked as: {})",
@@ -408,10 +503,21 @@ fn main() -> Result<()> {
         Cmd::Profiles => cmd_profiles(),
         Cmd::Wipe(args) => cmd_wipe(args, cli.legacy),
         Cmd::Providers => cmd_providers(),
-        Cmd::Benchmark { bytes, block } => cmd_benchmark(bytes, block),
+        Cmd::Benchmark { bytes, block, history } => cmd_benchmark(bytes, block, history.as_deref()),
+        Cmd::Keygen { out } => {
+            let (pub_path, fp) = scuttle_signing::write_ed25519_keypair(&out)
+                .with_context(|| format!("writing {}", out.display()))?;
+            println!("Ed25519 key written to {} (public key: {})", out.display(), pub_path.display());
+            println!("fingerprint: {fp}");
+            Ok(())
+        }
+        Cmd::Sign { file, ed25519_key, gpg_key, x509_cert, x509_key, gpg_homedir } =>
+            cmd_sign(&file, ed25519_key, gpg_key, x509_cert, x509_key, gpg_homedir),
+        Cmd::VerifySig { file, sig, ed25519_pub, ca, gpg_homedir } =>
+            cmd_verify_sig(&file, sig, ed25519_pub, ca, gpg_homedir),
         Cmd::Smart { device } => cmd_smart(&device),
         Cmd::Tpm { action } => cmd_tpm(action),
-        Cmd::Batch { spec } => cmd_batch(&spec),
+        Cmd::Batch { spec, i_know_this_destroys_data, force } => cmd_batch(&spec, i_know_this_destroys_data, force),
         Cmd::Serve { socket } => cmd_serve(&socket),
         Cmd::Selftest => cmd_selftest(),
         Cmd::Sbom => cmd_sbom(),
@@ -453,11 +559,16 @@ fn cmd_inspect(device: &std::path::Path) -> Result<()> {
         return Err(anyhow!("device path does not exist: {}", device.display()));
     }
     let devs = enumerate().context("enumerating /sys/block")?;
-    let dev = devs.iter().find(|d| std::path::Path::new(&d.path) == device)
-        .ok_or_else(|| anyhow!("device not found in /sys/block enumeration: {}", device.display()))?;
+    let mut dev = devs.iter().find(|d| std::path::Path::new(&d.path) == device)
+        .ok_or_else(|| anyhow!("device not found in /sys/block enumeration: {}", device.display()))?
+        .clone();
+    let notes = scuttle_firmware::probe_capabilities(&mut dev);
 
-    print_device(dev, 0);
-    let media = classify(dev).context("classifying device media")?;
+    print_device(&dev, 0);
+    for n in &notes {
+        println!("  (probe) {n}");
+    }
+    let media = classify(&dev).context("classifying device media")?;
     println!("\n=== Layer 2 — Media Intelligence ===");
     println!("  media_class:    {}", media.media_class);
     println!("  media_subclass: {}", media.media_subclass);
@@ -513,29 +624,15 @@ fn cmd_wipe(args: WipeArgs, legacy: bool) -> Result<()> {
         ));
     }
 
-    // Emit deprecation warnings for legacy flags that have an effect.
     if legacy {
-        if args.autonuke     { eprintln!("scuttle: --autonuke is deprecated (scuttle wipe is always non-interactive)"); }
-        if args.autopoweroff { eprintln!("scuttle: --autopoweroff is deprecated (scuttle does not power off)"); }
-        if args.force        { eprintln!("scuttle: --force is deprecated (use --i-know-this-destroys-data)"); }
-        if args.nogui        { eprintln!("scuttle: --nogui is a no-op (scuttle has no GUI yet)"); }
-        if args.nousb        { eprintln!("scuttle: --nousb is accepted but scheduled for a future release "); }
-        if args.nowait       { eprintln!("scuttle: --nowait is a no-op (scuttle always exits after wipe)"); }
-        if args.nosignals    { eprintln!("scuttle: --nosignals is a no-op (signal handling scheduled for a future release)"); }
+        if args.autonuke { eprintln!("scuttle: --autonuke accepted (scuttle wipe never prompts)"); }
+        if args.nogui    { eprintln!("scuttle: --nogui accepted (scuttle wipe is text-only; see `scuttle tui`)"); }
+        if args.nowait   { eprintln!("scuttle: --nowait accepted (scuttle exits when the wipe ends)"); }
         if args.verbose_legacy { eprintln!("scuttle: --verbose is deprecated (use -v / -vv / -vvv)"); }
-        if args.sync.is_some()    { eprintln!("scuttle: --sync is a no-op (scuttle uses per-pass fdatasync)"); }
-        if args.logfile.is_some() { eprintln!("scuttle: --logfile is accepted but logs go to stderr (v0.7 will wire it)"); }
-        if args.exclude.is_some() { eprintln!("scuttle: --exclude is accepted but scheduled for a future release (v0.7)"); }
-        if args.pdftag       { eprintln!("scuttle: --pdftag is a no-op (host tag scheduled for a future release)"); }
-        if args.pdfduplex    { eprintln!("scuttle: --pdfduplex is a no-op (duplex scheduled for a future release)"); }
-        if args.directio     { eprintln!("scuttle: --directio is a no-op (O_DIRECT scheduled for a future release)"); }
-        if args.cachedio     { eprintln!("scuttle: --cachedio is the default in v0.2"); }
-        if args.reverse      { eprintln!("scuttle: --reverse is accepted but scheduled for a future release (v0.7)"); }
-        if args.scatter      { eprintln!("scuttle: --scatter is accepted but scheduled for a future release (v0.7)"); }
-        if args.no_retry_on_io_errors { eprintln!("scuttle: --no-retry-on-io-errors is accepted but scheduled for a future release (v0.7)"); }
-        if args.no_abort_on_block_errors { eprintln!("scuttle: --no-abort-on-block-errors is accepted but scheduled for a future release (v0.7)"); }
-        if args.prng_benchmark { eprintln!("scuttle: --prng-benchmark is a no-op (use `scuttle providers` to see PRNGs)"); }
-        if args.prng_bench_seconds.is_some() { eprintln!("scuttle: --prng-bench-seconds is a no-op"); }
+    }
+
+    if args.prng_benchmark {
+        return cmd_prng_benchmark(args.prng_bench_seconds.unwrap_or(1.0), args.io_block);
     }
 
     // Resolve method or profile (mutually exclusive).
@@ -577,8 +674,8 @@ fn cmd_wipe(args: WipeArgs, legacy: bool) -> Result<()> {
             }
         } else if let Some(m) = &args.method {
             let prng = match &args.prng {
-                Some(n) => arc_for_prng_name(n)?,
-                None => Arc::new(scuttle_prng::ChaCha20Prng),
+                Some(n) => arc_for_prng_name_timed(n, args.prng_bench_seconds)?,
+                None => scuttle_prng::default_provider(),
             };
             let spec = method_by_name(m, prng.clone())
                 .ok_or_else(|| anyhow!("unknown method '{m}"))?;
@@ -624,27 +721,35 @@ fn cmd_wipe(args: WipeArgs, legacy: bool) -> Result<()> {
         }
     };
 
+    check_target_allowed(&args, &dev, is_block)?;
+    let mut dev = dev;
+    if is_block {
+        for n in scuttle_firmware::probe_capabilities(&mut dev) {
+            log::info!("capability probe: {n}");
+        }
+    }
+
     let media = classify(&dev).context("classifying device media")?;
 
     // Resolve PRNG (used for any PrngStream pass).
     let _prng_reg = PrngRegistry::default();
     let prng: Arc<dyn PrngProvider> = match &prng_name {
-        Some(n) => arc_for_prng_name(n)?,
+        Some(n) => arc_for_prng_name_timed(n, args.prng_bench_seconds)?,
         None => {
             // For modern profiles, try to use the first PRNG in the pool.
             if let Some(prof_name) = &args.profile {
                 let p = profile_by_name(prof_name).ok();
                 if let Some(p) = p {
                     if !p.prng_pool.is_empty() {
-                        arc_for_prng_name(&p.prng_pool[0]).unwrap_or_else(|_| Arc::new(scuttle_prng::ChaCha20Prng))
+                        arc_for_prng_name_timed(&p.prng_pool[0], args.prng_bench_seconds).unwrap_or_else(|_| scuttle_prng::default_provider())
                     } else {
-                        Arc::new(scuttle_prng::ChaCha20Prng)
+                        scuttle_prng::default_provider()
                     }
                 } else {
-                    Arc::new(scuttle_prng::ChaCha20Prng)
+                    scuttle_prng::default_provider()
                 }
             } else {
-                Arc::new(scuttle_prng::ChaCha20Prng)
+                scuttle_prng::default_provider()
             }
         }
     };
@@ -681,6 +786,28 @@ fn cmd_wipe(args: WipeArgs, legacy: bool) -> Result<()> {
     if cli_noblank { noblank = true; }
     let method_label_for_output = method_spec.label.to_string();
 
+    // Profile constraints (modern profiles).
+    let constraints = args.profile.as_deref()
+        .and_then(|n| profile_by_name(n).ok())
+        .filter(|p| p.is_modern)
+        .map(|p| p.constraints);
+    let mut abort_on_verify_failure = false;
+    if let Some(c) = &constraints {
+        let r = c.rounds_for(method_spec.passes.len(), rounds);
+        if r != rounds {
+            eprintln!("scuttle: profile needs at least {} passes; rounds {} -> {}",
+                c.minimum_passes.unwrap_or(1), rounds, r);
+            rounds = r;
+        }
+        abort_on_verify_failure = c.abort_on_verify_failure();
+        if c.require_secure_erase_capable() && firmware_erase.is_none() {
+            bail!("profile requires a firmware secure erase, and {} offers none that scuttle can run", dev.path);
+        }
+        if c.require_signed_certificate() && signer_from_args(&args)?.is_none() {
+            bail!("profile requires a signed certificate: pass --sign-ed25519-key, --sign-gpg-key or --sign-x509-cert/--sign-x509-key");
+        }
+    }
+
     // Resolve hash.
     let _hash_reg = HashRegistry::default();
     let hash: Box<dyn HashProvider> = match args.hash.as_deref() {
@@ -689,13 +816,11 @@ fn cmd_wipe(args: WipeArgs, legacy: bool) -> Result<()> {
         Some("blake3") => Box::new(Blake3),
         Some(other) => return Err(anyhow!("unknown hash '{other}'")),
     };
+    if cfg!(feature = "fips") && !hash.fips_eligible() {
+        bail!("{} is not FIPS-eligible; this is a FIPS build (use sha-256 or sha-512)", hash.name());
+    }
 
-    let verify_level = match verify_str.to_ascii_lowercase().as_str() {
-        "none" | "off" | "0" => VerifyLevel::None,
-        "final" | "last" | "1" => VerifyLevel::FinalPass,
-        "every" | "all" | "2" => VerifyLevel::EveryPass,
-        other => return Err(anyhow!("unknown verify level '{other}'")),
-    };
+    let verify_level = parse_verify(&verify_str)?;
 
     // Anonymize serials if --quiet.
     let dev_for_run: NwipeDevice = if args.quiet {
@@ -707,17 +832,21 @@ fn cmd_wipe(args: WipeArgs, legacy: bool) -> Result<()> {
         dev
     };
 
+    let cancel = signal_flag(args.nosignals)?;
     let opts = JobOptions {
         io_block: args.io_block,
         verify: verify_level,
         noblank,
         rounds,
         firmware_erase,
-        on_progress: Some(std::sync::Arc::new(|pi: usize, pt: usize, bd: u64, bt: u64| {
-            let pct = if bt > 0 { (bd as f64 / bt as f64) * 100.0 } else { 0.0 };
-            eprint!("\r  pass {}/{}: {:>6.2}% ({:>10} / {:<10})   ",
-                    pi, pt, pct, format_size(bd), format_size(bt));
-        })),
+        on_progress: Some(progress_printer()),
+        cancel,
+        order: io_order(&args),
+        direct_io: args.directio,
+        sync_every: args.sync.unwrap_or(0),
+        retries: if args.no_retry_on_io_errors { 0 } else { 2 },
+        abort_on_block_error: !args.no_abort_on_block_errors,
+        abort_on_verify_failure,
     };
 
     eprintln!("scuttle v{} — about to wipe {} with method '{}', rounds={}",
@@ -728,7 +857,11 @@ fn cmd_wipe(args: WipeArgs, legacy: bool) -> Result<()> {
     eprintln!("  hash:      {}", hash.name());
     eprintln!("  verify:    {}", verify_str);
     eprintln!("  certificate: {}", cert_str);
-    eprintln!("  io_block:  {} bytes", args.io_block);
+    eprintln!("  io_block:  {} bytes ({} order, {} I/O)", args.io_block,
+        opts.order.as_str(), if opts.direct_io { "direct" } else { "cached" });
+    if opts.cancel.is_some() {
+        eprintln!("  press Ctrl-C to stop after the current block (twice to exit at once)");
+    }
     eprintln!();
 
     let outcome = run(&args.device, &dev_for_run, &media, &method_spec,
@@ -742,109 +875,34 @@ fn cmd_wipe(args: WipeArgs, legacy: bool) -> Result<()> {
         outcome.audit.avg_bandwidth_mbps,
         outcome.audit.bytes_written);
 
-    // Certificate output dispatch.
+    if outcome.aborted {
+        eprintln!("scuttle: wipe interrupted; the device is only partly overwritten");
+    }
+
     let basename = std::path::Path::new(&dev_for_run.path).file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "device".into());
-    let method_slug = method_label_for_output.to_lowercase()
-        .replace(' ', "-").replace('/', "-");
-    let out_dir = args.out.as_ref().and_then(|p| p.parent().map(|x| x.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
-    let out_stem = args.out.as_ref().and_then(|p| p.file_stem().map(|x| PathBuf::from(x)))
-        .map(|s| out_dir.join(s))
-        .unwrap_or_else(|| out_dir.join(format!("{}.{}", basename, method_slug)));
-
-    match cert_str.to_ascii_lowercase().as_str() {
-        "none" => {
-            eprintln!("scuttle: certificate output suppressed (--certificate none)");
-        }
-        "json" => {
-            let path = format!("{}.json", out_stem.to_string_lossy());
-            let json = outcome.audit.to_canonical_json().context("serializing audit record")?;
-            std::fs::write(&path, json).context("writing audit certificate")?;
-            eprintln!("audit certificate (JSON) written to: {}", path);
-        }
-        "pdf" => {
-            let path = format!("{}.pdf", out_stem.to_string_lossy());
-            scuttle_pdf::render_to_file(&outcome.audit, std::path::Path::new(&path))
-                .context("rendering PDF certificate")?;
-            eprintln!("audit certificate (PDF)  written to: {}", path);
-        }
-        "xml" => {
-            let path = format!("{}.xml", out_stem.to_string_lossy());
-            let xml = scuttle_audit::to_xml(&outcome.audit).context("rendering XML")?;
-            std::fs::write(&path, xml)?;
-            eprintln!("audit certificate (XML)  written to: {}", path);
-        }
-        "csv" => {
-            let path = format!("{}.csv", out_stem.to_string_lossy());
-            let csv = scuttle_audit::to_csv(&outcome.audit)?;
-            std::fs::write(&path, csv)?;
-            eprintln!("audit certificate (CSV)  written to: {}", path);
-        }
-        "html" => {
-            let path = format!("{}.html", out_stem.to_string_lossy());
-            let html = scuttle_audit::to_html(&outcome.audit)?;
-            std::fs::write(&path, html)?;
-            eprintln!("audit certificate (HTML) written to: {}", path);
-        }
-        "yaml" => {
-            let path = format!("{}.yaml", out_stem.to_string_lossy());
-            let yaml = scuttle_audit::to_yaml(&outcome.audit)?;
-            std::fs::write(&path, yaml)?;
-            eprintln!("audit certificate (YAML) written to: {}", path);
-        }
-        "both" => {
-            let jpath = format!("{}.json", out_stem.to_string_lossy());
-            let json = outcome.audit.to_canonical_json().context("serializing audit record")?;
-            std::fs::write(&jpath, json).context("writing audit certificate JSON")?;
-            eprintln!("audit certificate (JSON) written to: {}", jpath);
-            let ppath = format!("{}.pdf", out_stem.to_string_lossy());
-            scuttle_pdf::render_to_file(&outcome.audit, std::path::Path::new(&ppath))
-                .context("rendering PDF certificate")?;
-            eprintln!("audit certificate (PDF)  written to: {}", ppath);
-        }
-        "all" => {
-            let jpath = format!("{}.json", out_stem.to_string_lossy());
-            std::fs::write(&jpath, outcome.audit.to_canonical_json()?)?;
-            eprintln!("audit certificate (JSON) written to: {}", jpath);
-            let ppath = format!("{}.pdf", out_stem.to_string_lossy());
-            scuttle_pdf::render_to_file(&outcome.audit, std::path::Path::new(&ppath))?;
-            eprintln!("audit certificate (PDF)  written to: {}", ppath);
-            let xpath = format!("{}.xml", out_stem.to_string_lossy());
-            std::fs::write(&xpath, scuttle_audit::to_xml(&outcome.audit)?)?;
-            eprintln!("audit certificate (XML)  written to: {}", xpath);
-            let cpath = format!("{}.csv", out_stem.to_string_lossy());
-            std::fs::write(&cpath, scuttle_audit::to_csv(&outcome.audit)?)?;
-            eprintln!("audit certificate (CSV)  written to: {}", cpath);
-            let hpath = format!("{}.html", out_stem.to_string_lossy());
-            std::fs::write(&hpath, scuttle_audit::to_html(&outcome.audit)?)?;
-            eprintln!("audit certificate (HTML) written to: {}", hpath);
-            let ypath = format!("{}.yaml", out_stem.to_string_lossy());
-            std::fs::write(&ypath, scuttle_audit::to_yaml(&outcome.audit)?)?;
-            eprintln!("audit certificate (YAML) written to: {}", ypath);
-        }
-        other => return Err(anyhow!("unknown certificate format '{other}' (use none|json|pdf|xml|csv|html|yaml|both|all)")),
-    }
+    let method_slug = slug(&method_label_for_output);
+    let out_stem = out_stem_for(&args, &format!("{basename}.{method_slug}"));
+    let pdf_opts = pdf_options(&args, &outcome.audit);
+    write_certificates(&outcome.audit, &out_stem, &cert_str, &pdf_opts)?;
+    sign_certificate(&args, &outcome.audit, &out_stem, &cert_str)?;
 
     // Legacy --PDFreportpath: also write a PDF to that directory if specified.
     if let Some(p) = &args.pdf_report_path {
         if p.to_string_lossy() != "noPDF" && cert_str.to_ascii_lowercase() != "none" {
             let ppath = p.join(format!("{}.{}.pdf", basename, method_slug));
-            scuttle_pdf::render_to_file(&outcome.audit, &ppath)
+            scuttle_pdf::render_to_file_with(&outcome.audit, &pdf_opts, &ppath)
                 .context("rendering legacy PDFreportpath PDF")?;
             eprintln!("legacy PDFreportpath PDF written to: {}", ppath.display());
         }
     }
 
-    if !outcome.ok {
-        std::process::exit(1);
-    }
-    Ok(())
+    finish_job(outcome.ok, outcome.aborted, args.autopoweroff)
 }
 
 /// Free-space-only wipe: no block-device access; file-fill + delete.
-fn cmd_wipe_freespace(args: WipeArgs, _legacy: bool) -> Result<()> {
+fn cmd_wipe_freespace(args: WipeArgs, legacy: bool) -> Result<()> {
     use scuttle_freespace::{FreespaceOptions, run as fs_run};
 
     if !args.device.exists() {
@@ -854,8 +912,8 @@ fn cmd_wipe_freespace(args: WipeArgs, _legacy: bool) -> Result<()> {
     // Resolve method (default: zero).
     let method = if let Some(m) = &args.method {
         let prng = match &args.prng {
-            Some(n) => arc_for_prng_name(n)?,
-            None => Arc::new(scuttle_prng::ChaCha20Prng),
+            Some(n) => arc_for_prng_name_timed(n, args.prng_bench_seconds)?,
+            None => scuttle_prng::default_provider(),
         };
         method_by_name(m, prng).ok_or_else(|| anyhow!("unknown method '{m}"))?
     } else if let Some(prof_name) = &args.profile {
@@ -872,13 +930,14 @@ fn cmd_wipe_freespace(args: WipeArgs, _legacy: bool) -> Result<()> {
         Some("blake3") => Box::new(Blake3),
         Some(other) => return Err(anyhow!("unknown hash '{other}'")),
     };
+    if cfg!(feature = "fips") && !hash.fips_eligible() {
+        bail!("{} is not FIPS-eligible; this is a FIPS build (use sha-256 or sha-512)", hash.name());
+    }
 
-    let verify_level = match args.verify.as_deref().unwrap_or("none") {
-        "none" | "off" | "0" => scuttle_verify::VerifyLevel::None,
-        "final" | "last" | "1" => scuttle_verify::VerifyLevel::FinalPass,
-        "every" | "all" | "2" => scuttle_verify::VerifyLevel::EveryPass,
-        other => return Err(anyhow!("unknown verify level '{other}'")),
-    };
+    let verify_level = parse_verify(args.verify.as_deref().unwrap_or("none"))?;
+    if legacy && (args.reverse || args.scatter || args.directio) {
+        eprintln!("scuttle: --reverse/--scatter/--directio apply to block devices; free-space mode writes files in order");
+    }
 
     let cert_str = args.certificate.as_deref().unwrap_or("json").to_string();
 
@@ -887,12 +946,10 @@ fn cmd_wipe_freespace(args: WipeArgs, _legacy: bool) -> Result<()> {
         verify: verify_level,
         rounds: args.rounds.unwrap_or(1),
         max_file_size: args.max_file_mib * 1024 * 1024,
-        on_progress: Some(std::sync::Arc::new(|bd: u64, bt: u64| {
-            let pct = if bt > 0 { (bd as f64 / bt as f64) * 100.0 } else { 0.0 };
-            eprint!("\r  freespace fill: {:>6.2}% ({:>10} / {:<10})   ",
-                    pct, format_size(bd), format_size(bt));
-        })),
+        on_progress: Some(freespace_progress_printer()),
         temp_dir: None,
+        max_total_bytes: None,
+        cancel: signal_flag(args.nosignals)?,
     };
 
     eprintln!("scuttle v{} — freespace-only wipe on {}", env!("CARGO_PKG_VERSION"), args.device.display());
@@ -919,97 +976,254 @@ fn cmd_wipe_freespace(args: WipeArgs, _legacy: bool) -> Result<()> {
         eprintln!("  free after:    {}", format_size(after));
     }
 
-    // Certificate output.
+    if outcome.aborted {
+        eprintln!("scuttle: free-space wipe interrupted; its temp files were removed");
+    }
+    for p in &outcome.temp_paths {
+        eprintln!("scuttle: could not delete temp file {}", p.display());
+    }
+
     let basename = std::path::Path::new(&args.device).file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "freespace".into());
-    let method_slug = method.label.to_lowercase().replace(' ', "-").replace('/', "-");
-    let out_dir = args.out.as_ref().and_then(|p| p.parent().map(|x| x.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
-    let out_stem = args.out.as_ref().and_then(|p| p.file_stem().map(|x| PathBuf::from(x)))
-        .map(|s| out_dir.join(s))
-        .unwrap_or_else(|| out_dir.join(format!("{}.freespace-{}", basename, method_slug)));
+    let out_stem = out_stem_for(&args, &format!("{basename}.freespace-{}", slug(&method.label)));
+    let pdf_opts = pdf_options(&args, &outcome.audit);
+    write_certificates(&outcome.audit, &out_stem, &cert_str, &pdf_opts)?;
+    sign_certificate(&args, &outcome.audit, &out_stem, &cert_str)?;
 
-    match cert_str.to_ascii_lowercase().as_str() {
+    finish_job(outcome.ok, outcome.aborted, args.autopoweroff)
+}
+
+// ---------------------------------------------------------------------------
+// Wipe helpers
+
+/// The signer chosen by the --sign-* options, if any.
+fn signer_from_args(args: &WipeArgs) -> Result<Option<Box<dyn scuttle_signing::SignerBackend>>> {
+    Ok(if let Some(k) = &args.sign_ed25519_key {
+        Some(Box::new(scuttle_signing::Ed25519Signer::new(scuttle_signing::load_ed25519_key(k)?)))
+    } else if let Some(k) = &args.sign_gpg_key {
+        Some(Box::new(scuttle_signing::OpenPgpSigner {
+            key: (k != "default").then(|| k.clone()),
+            homedir: None,
+        }))
+    } else if let (Some(cert), Some(key)) = (&args.sign_x509_cert, &args.sign_x509_key) {
+        Some(Box::new(scuttle_signing::X509Signer { cert: cert.clone(), key: key.clone() }))
+    } else {
+        None
+    })
+}
+
+/// Sign the JSON certificate when a --sign-* option is given. The signature
+/// covers the JSON file's bytes; it is written beside it as `.json.sig.json`.
+/// If the chosen format has no JSON file, the JSON certificate is written too.
+fn sign_certificate(
+    args: &WipeArgs,
+    audit: &scuttle_audit::AuditRecord,
+    out_stem: &std::path::Path,
+    cert_str: &str,
+) -> Result<()> {
+    let Some(signer) = signer_from_args(args)? else { return Ok(()) };
+    let json_path = PathBuf::from(format!("{}.json", out_stem.to_string_lossy()));
+    if !matches!(cert_str.to_ascii_lowercase().as_str(), "json" | "both" | "all") {
+        std::fs::write(&json_path, audit.to_sorted_json()?)
+            .context("writing JSON certificate for signing")?;
+        eprintln!("audit certificate (JSON) written to: {} (needed for the signature)", json_path.display());
+    }
+    let payload = std::fs::read(&json_path)?;
+    let sig = signer.sign_bytes(&payload).context("signing the certificate")?;
+    let sig_path = sig_path_for(&json_path);
+    std::fs::write(&sig_path, serde_json::to_string_pretty(&scuttle_signing::SignatureJson::from(&sig))?)?;
+    eprintln!("{} signature ({}) written to: {}", sig.algorithm, sig.key_fingerprint, sig_path.display());
+    Ok(())
+}
+// ---------------------------------------------------------------------------
+
+fn parse_verify(s: &str) -> Result<VerifyLevel> {
+    Ok(match s.to_ascii_lowercase().as_str() {
+        "none" | "off" | "0" => VerifyLevel::None,
+        "final" | "last" | "1" => VerifyLevel::FinalPass,
+        "every" | "all" | "2" => VerifyLevel::EveryPass,
+        "spot" | "spot5" | "3" => VerifyLevel::Spot5Pct,
+        "entire" | "4" => VerifyLevel::EntireDevice,
+        "statistical" | "full" | "5" => VerifyLevel::FullStatistical,
+        other => bail!("unknown verify level '{other}' (none|final|every|spot|entire|statistical)"),
+    })
+}
+
+fn io_order(args: &WipeArgs) -> scuttle_verify::IoOrder {
+    if args.reverse {
+        scuttle_verify::IoOrder::Reverse
+    } else if args.scatter {
+        scuttle_verify::IoOrder::Scatter
+    } else {
+        scuttle_verify::IoOrder::Forward
+    }
+}
+
+/// Install the interrupt handlers unless --nosignals was given.
+fn signal_flag(nosignals: bool) -> Result<Option<Arc<std::sync::atomic::AtomicBool>>> {
+    if nosignals {
+        return Ok(None);
+    }
+    Ok(Some(scuttle_core::signals::install().context("installing signal handlers")?))
+}
+
+/// Refuse targets excluded by --exclude / --nousb, and mounted devices
+/// unless --force is given.
+fn check_target_allowed(args: &WipeArgs, dev: &NwipeDevice, is_block: bool) -> Result<()> {
+    let name = std::path::Path::new(&dev.path).file_name()
+        .map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    if let Some(list) = &args.exclude {
+        let target = std::fs::canonicalize(&dev.path).unwrap_or_else(|_| PathBuf::from(&dev.path));
+        for item in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let item_path = if item.contains('/') { PathBuf::from(item) } else { PathBuf::from("/dev").join(item) };
+            let item_canon = std::fs::canonicalize(&item_path).unwrap_or(item_path);
+            if item_canon == target || item == name {
+                bail!("{} is excluded by --exclude", dev.path);
+            }
+        }
+    }
+    if args.nousb && dev.bus == scuttle_devices::Bus::Usb {
+        bail!("{} is a USB device and --nousb is set", dev.path);
+    }
+    if is_block && !args.force {
+        if let Some(m) = scuttle_devices::in_use(&name) {
+            bail!("{} is in use: {} is mounted on {} (unmount it, or pass --force)", dev.path, m.0, m.1);
+        }
+    }
+    Ok(())
+}
+
+/// Progress line for block wipes, redrawn at most ten times a second.
+fn progress_printer() -> scuttle_core::ProgressCb {
+    let last = std::sync::Mutex::new(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    Arc::new(move |p: &scuttle_core::Progress| {
+        let done = p.bytes_done == p.bytes_total;
+        let mut l = last.lock().unwrap();
+        if !done && l.elapsed() < std::time::Duration::from_millis(100) {
+            return;
+        }
+        *l = std::time::Instant::now();
+        let pct = if p.bytes_total > 0 { p.bytes_done as f64 / p.bytes_total as f64 * 100.0 } else { 100.0 };
+        eprint!("\r  pass {}/{} {:<6}: {:>6.2}% ({:>10} / {:<10})   ",
+            p.pass_index, p.pass_total, p.phase.as_str(), pct,
+            format_size(p.bytes_done), format_size(p.bytes_total));
+        if done {
+            eprintln!();
+        }
+    })
+}
+
+fn freespace_progress_printer() -> scuttle_freespace::FsProgressCb {
+    let last = std::sync::Mutex::new(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    Arc::new(move |pi: usize, pt: usize, bd: u64, bt: u64| {
+        let mut l = last.lock().unwrap();
+        if l.elapsed() < std::time::Duration::from_millis(100) {
+            return;
+        }
+        *l = std::time::Instant::now();
+        let pct = if bt > 0 { bd as f64 / bt as f64 * 100.0 } else { 100.0 };
+        eprint!("\r  pass {pi}/{pt} freespace: {pct:>6.2}% ({:>10} / {:<10})   ",
+            format_size(bd), format_size(bt));
+    })
+}
+
+fn slug(label: &str) -> String {
+    label.to_lowercase().replace([' ', '/'], "-")
+}
+
+fn out_stem_for(args: &WipeArgs, default_name: &str) -> PathBuf {
+    let out_dir = args.out.as_ref().and_then(|p| p.parent().map(|x| x.to_path_buf()))
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("."));
+    args.out.as_ref().and_then(|p| p.file_stem().map(PathBuf::from))
+        .map(|s| out_dir.join(s))
+        .unwrap_or_else(|| out_dir.join(default_name))
+}
+
+fn pdf_options(args: &WipeArgs, audit: &scuttle_audit::AuditRecord) -> scuttle_pdf::PdfOptions {
+    scuttle_pdf::PdfOptions {
+        host_tag: if args.pdftag { scuttle_pdf::host_tag(audit) } else { None },
+        duplex: args.pdfduplex,
+    }
+}
+
+/// Write the audit certificate(s) in the requested format(s).
+fn write_certificates(
+    audit: &scuttle_audit::AuditRecord,
+    out_stem: &std::path::Path,
+    cert_str: &str,
+    pdf_opts: &scuttle_pdf::PdfOptions,
+) -> Result<()> {
+    let fmt = cert_str.to_ascii_lowercase();
+    let formats: &[&str] = match fmt.as_str() {
         "none" => {
             eprintln!("scuttle: certificate output suppressed (--certificate none)");
+            return Ok(());
         }
-        "json" => {
-            let path = format!("{}.json", out_stem.to_string_lossy());
-            let json = outcome.audit.to_canonical_json().context("serializing audit record")?;
-            std::fs::write(&path, json).context("writing audit certificate")?;
-            eprintln!("audit certificate (JSON) written to: {}", path);
+        "both" => &["json", "pdf"],
+        "all" => &["json", "pdf", "xml", "csv", "html", "yaml"],
+        "json" => &["json"],
+        "pdf" => &["pdf"],
+        "xml" => &["xml"],
+        "csv" => &["csv"],
+        "html" => &["html"],
+        "yaml" => &["yaml"],
+        other => bail!("unknown certificate format '{other}' (use none|json|pdf|xml|csv|html|yaml|both|all)"),
+    };
+    for f in formats {
+        let path = PathBuf::from(format!("{}.{f}", out_stem.to_string_lossy()));
+        match *f {
+            "pdf" => scuttle_pdf::render_to_file_with(audit, pdf_opts, &path)
+                .context("rendering PDF certificate")?,
+            "json" => std::fs::write(&path, audit.to_sorted_json().context("serializing audit record")?)
+                .context("writing JSON certificate")?,
+            "xml" => std::fs::write(&path, scuttle_audit::to_xml(audit)?)?,
+            "csv" => std::fs::write(&path, scuttle_audit::to_csv(audit)?)?,
+            "html" => std::fs::write(&path, scuttle_audit::to_html(audit)?)?,
+            "yaml" => std::fs::write(&path, scuttle_audit::to_yaml(audit)?)?,
+            _ => unreachable!(),
         }
-        "pdf" => {
-            let path = format!("{}.pdf", out_stem.to_string_lossy());
-            scuttle_pdf::render_to_file(&outcome.audit, std::path::Path::new(&path))
-                .context("rendering PDF certificate")?;
-            eprintln!("audit certificate (PDF)  written to: {}", path);
-        }
-        "xml" => {
-            let path = format!("{}.xml", out_stem.to_string_lossy());
-            let xml = scuttle_audit::to_xml(&outcome.audit).context("rendering XML")?;
-            std::fs::write(&path, xml)?;
-            eprintln!("audit certificate (XML)  written to: {}", path);
-        }
-        "csv" => {
-            let path = format!("{}.csv", out_stem.to_string_lossy());
-            let csv = scuttle_audit::to_csv(&outcome.audit)?;
-            std::fs::write(&path, csv)?;
-            eprintln!("audit certificate (CSV)  written to: {}", path);
-        }
-        "html" => {
-            let path = format!("{}.html", out_stem.to_string_lossy());
-            let html = scuttle_audit::to_html(&outcome.audit)?;
-            std::fs::write(&path, html)?;
-            eprintln!("audit certificate (HTML) written to: {}", path);
-        }
-        "yaml" => {
-            let path = format!("{}.yaml", out_stem.to_string_lossy());
-            let yaml = scuttle_audit::to_yaml(&outcome.audit)?;
-            std::fs::write(&path, yaml)?;
-            eprintln!("audit certificate (YAML) written to: {}", path);
-        }
-        "both" => {
-            let jpath = format!("{}.json", out_stem.to_string_lossy());
-            let json = outcome.audit.to_canonical_json().context("serializing audit record")?;
-            std::fs::write(&jpath, json).context("writing audit certificate JSON")?;
-            eprintln!("audit certificate (JSON) written to: {}", jpath);
-            let ppath = format!("{}.pdf", out_stem.to_string_lossy());
-            scuttle_pdf::render_to_file(&outcome.audit, std::path::Path::new(&ppath))
-                .context("rendering PDF certificate")?;
-            eprintln!("audit certificate (PDF)  written to: {}", ppath);
-        }
-        "all" => {
-            let jpath = format!("{}.json", out_stem.to_string_lossy());
-            std::fs::write(&jpath, outcome.audit.to_canonical_json()?)?;
-            eprintln!("audit certificate (JSON) written to: {}", jpath);
-            let ppath = format!("{}.pdf", out_stem.to_string_lossy());
-            scuttle_pdf::render_to_file(&outcome.audit, std::path::Path::new(&ppath))?;
-            eprintln!("audit certificate (PDF)  written to: {}", ppath);
-            let xpath = format!("{}.xml", out_stem.to_string_lossy());
-            std::fs::write(&xpath, scuttle_audit::to_xml(&outcome.audit)?)?;
-            eprintln!("audit certificate (XML)  written to: {}", xpath);
-            let cpath = format!("{}.csv", out_stem.to_string_lossy());
-            std::fs::write(&cpath, scuttle_audit::to_csv(&outcome.audit)?)?;
-            eprintln!("audit certificate (CSV)  written to: {}", cpath);
-            let hpath = format!("{}.html", out_stem.to_string_lossy());
-            std::fs::write(&hpath, scuttle_audit::to_html(&outcome.audit)?)?;
-            eprintln!("audit certificate (HTML) written to: {}", hpath);
-            let ypath = format!("{}.yaml", out_stem.to_string_lossy());
-            std::fs::write(&ypath, scuttle_audit::to_yaml(&outcome.audit)?)?;
-            eprintln!("audit certificate (YAML) written to: {}", ypath);
-        }
-        other => return Err(anyhow!("unknown certificate format '{other}' (use none|json|pdf|xml|csv|html|yaml|both|all)")),
+        eprintln!("audit certificate ({:<4}) written to: {}", f.to_uppercase(), path.display());
     }
+    Ok(())
+}
 
-    if !outcome.ok {
+/// Exit status: 0 success, 1 failure, 130 interrupted. Powers off after a
+/// completed (not interrupted) job when --autopoweroff is set.
+fn finish_job(ok: bool, aborted: bool, autopoweroff: bool) -> Result<()> {
+    if aborted {
+        std::process::exit(130);
+    }
+    if autopoweroff {
+        eprintln!("scuttle: --autopoweroff: powering off");
+        let status = std::process::Command::new("poweroff").status()
+            .or_else(|_| std::process::Command::new("shutdown").args(["-P", "now"]).status());
+        match status {
+            Ok(s) if s.success() => {}
+            Ok(s) => eprintln!("scuttle: poweroff exited with {s}"),
+            Err(e) => eprintln!("scuttle: could not run poweroff: {e}"),
+        }
+    }
+    if !ok {
         std::process::exit(1);
     }
     Ok(())
 }
 
-fn cmd_benchmark(bytes: u64, block: usize) -> Result<()> {
+fn cmd_prng_benchmark(seconds: f64, block: usize) -> Result<()> {
+    let pr = PrngRegistry::default();
+    eprintln!("Benchmarking {} PRNGs for {seconds:.2}s each ({block} byte blocks)...", pr.list().len());
+    let results = scuttle_benchmark::bench_prngs_for(&pr, seconds, block, false);
+    println!("{}", scuttle_benchmark::format_leaderboard(&results));
+    let csprng = scuttle_benchmark::bench_prngs_for(&pr, (seconds / 4.0).max(0.05), block, true);
+    if let Some(f) = scuttle_benchmark::fastest(&csprng) {
+        eprintln!("--prng=auto would pick: {} ({:.2} MB/s)", f.provider_name, f.throughput_mbps);
+    }
+    Ok(())
+}
+
+fn cmd_benchmark(bytes: u64, block: usize, history: Option<&std::path::Path>) -> Result<()> {
     let pr = PrngRegistry::default();
     let hr = HashRegistry::default();
     eprintln!("Benchmarking {} PRNGs and {} hashes ({} bytes each, {} byte blocks)...",
@@ -1026,6 +1240,12 @@ fn cmd_benchmark(bytes: u64, block: usize) -> Result<()> {
     }
     if let Some(f) = scuttle_benchmark::fastest(&hash_results) {
         eprintln!("Fastest hash: {} ({:.2} MB/s)", f.provider_name, f.throughput_mbps);
+    }
+    if let Some(path) = history {
+        let all: Vec<_> = prng_results.iter().chain(hash_results.iter()).cloned().collect();
+        scuttle_benchmark::append_history(path, &all)
+            .with_context(|| format!("appending to {}", path.display()))?;
+        eprintln!("results appended to {}", path.display());
     }
     Ok(())
 }
@@ -1105,40 +1325,165 @@ fn cmd_tpm(action: Option<TpmAction>) -> Result<()> {
                 Err(e) => Err(anyhow!("PCR read error: {}", e)),
             }
         }
-        Some(TpmAction::Erase { handle }) => {
-            match scuttle_tpm::tpm_crypto_erase(handle.as_deref()) {
-                Ok(r) => {
-                    println!("TPM erase: {} ({})", r.operation, r.tool);
-                    if r.success {
-                        println!("  SUCCESS");
-                    } else {
-                        println!("  FAILED: {}", r.stderr);
-                    }
-                    Ok(())
-                }
-                Err(e) => Err(anyhow!("TPM erase error: {}", e)),
+        Some(TpmAction::Seal { pcrs, handle }) => {
+            let k = scuttle_tpm::seal_key(&pcrs, handle.as_deref())
+                .map_err(|e| anyhow!("TPM seal error: {}", e))?;
+            println!("sealed a {}-byte key at {}", scuttle_tpm::KEY_BYTES, k.handle);
+            if k.pcr_selection.is_empty() {
+                println!("  not bound to PCRs");
+            } else {
+                println!("  bound to {}", k.pcr_selection);
+            }
+            Ok(())
+        }
+        Some(TpmAction::Unseal { handle, pcrs }) => {
+            use std::io::Write as _;
+            let mut key = scuttle_tpm::unseal_key(&handle, &pcrs)
+                .map_err(|e| anyhow!("TPM unseal error: {}", e))?;
+            let r = std::io::stdout().lock().write_all(&key);
+            key.iter_mut().for_each(|b| *b = 0);
+            r?;
+            Ok(())
+        }
+        Some(TpmAction::Erase { handle, i_know_this_destroys_data }) => {
+            if !i_know_this_destroys_data {
+                bail!("erasing a TPM key destroys any data encrypted with it; pass --i-know-this-destroys-data");
+            }
+            let r = scuttle_tpm::tpm_crypto_erase(&handle).map_err(|e| anyhow!("TPM erase error: {}", e))?;
+            println!("TPM erase: {} ({})", r.operation, r.tool);
+            if r.success {
+                println!("  SUCCESS");
+                Ok(())
+            } else {
+                Err(anyhow!("TPM erase failed: {} {}", r.stderr, r.notes.join("; ")))
             }
         }
     }
 }
 
-fn cmd_batch(spec_path: &std::path::Path) -> Result<()> {
+fn cmd_batch(spec_path: &std::path::Path, i_know: bool, force: bool) -> Result<()> {
     let spec = scuttle_batch::BatchSpec::from_file(spec_path)
         .context("parsing batch spec")?;
+    for job in &spec.jobs {
+        let p = std::path::Path::new(&job.device);
+        if !p.exists() {
+            bail!("batch job device does not exist: {}", job.device);
+        }
+        if is_block_device(p) {
+            if !i_know {
+                bail!("refusing to wipe block device {} without --i-know-this-destroys-data", job.device);
+            }
+            let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            if let (false, Some(m)) = (force, scuttle_devices::in_use(&name)) {
+                bail!("{} is in use: {} is mounted on {} (unmount it, or pass --force)", job.device, m.0, m.1);
+            }
+        }
+    }
+    let cert = spec.certificate.clone().unwrap_or_else(|| "json".into());
+    let out_dir = PathBuf::from(spec.out_dir.clone().unwrap_or_else(|| ".".into()));
+    if cert != "none" {
+        std::fs::create_dir_all(&out_dir)
+            .with_context(|| format!("creating {}", out_dir.display()))?;
+    }
     eprintln!("scuttle batch: mode={}, jobs={}", spec.mode, spec.jobs.len());
-    let scheduler = spec.build_scheduler().context("building scheduler")?;
+    let cancel = signal_flag(false)?;
+    let scheduler = spec.build_scheduler_with_cancel(cancel).context("building scheduler")?;
     let result = scheduler.run().context("running batch")?;
     eprintln!("\nbatch result: {} total, {} success, {} failed ({:.2}s)",
         result.total_jobs, result.successful, result.failed, result.total_duration_sec);
+    let mut aborted = false;
     for r in &result.results {
-        let status = if r.success { "OK" } else { "FAIL" };
+        let status = match r.audit.as_ref().map(|a| a.result.as_str()) {
+            Some("aborted") => { aborted = true; "ABORTED" }
+            _ if r.success => "OK",
+            _ => "FAIL",
+        };
         eprintln!("  {} {} ({:.2}s)", status, r.device_path.display(), r.duration_sec);
         if let Some(err) = &r.error {
             eprintln!("    error: {}", err);
         }
+        if let Some(audit) = &r.audit {
+            let base = r.device_path.file_name()
+                .map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "device".into());
+            let stem = out_dir.join(format!("{base}.{}", slug(&audit.method_label)));
+            write_certificates(audit, &stem, &cert, &scuttle_pdf::PdfOptions::default())?;
+        }
     }
+    if aborted || scuttle_core::signals::interrupted() { std::process::exit(130); }
     if result.failed > 0 { std::process::exit(1); }
     Ok(())
+}
+
+fn sig_path_for(file: &std::path::Path) -> PathBuf {
+    PathBuf::from(format!("{}.sig.json", file.display()))
+}
+
+fn cmd_sign(
+    file: &std::path::Path,
+    ed25519_key: Option<PathBuf>,
+    gpg_key: Option<String>,
+    x509_cert: Option<PathBuf>,
+    x509_key: Option<PathBuf>,
+    gpg_homedir: Option<PathBuf>,
+) -> Result<()> {
+    use scuttle_signing::SignerBackend;
+    let payload = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+    let signer: Box<dyn SignerBackend> = if let Some(k) = ed25519_key {
+        Box::new(scuttle_signing::Ed25519Signer::new(scuttle_signing::load_ed25519_key(&k)?))
+    } else if let Some(k) = gpg_key {
+        Box::new(scuttle_signing::OpenPgpSigner {
+            key: (k != "default").then_some(k),
+            homedir: gpg_homedir,
+        })
+    } else if let (Some(cert), Some(key)) = (x509_cert, x509_key) {
+        Box::new(scuttle_signing::X509Signer { cert, key })
+    } else {
+        bail!("choose a key: --ed25519-key, --gpg-key or --x509-cert with --x509-key");
+    };
+    let sig = signer.sign_bytes(&payload)?;
+    let out = sig_path_for(file);
+    std::fs::write(&out, serde_json::to_string_pretty(&scuttle_signing::SignatureJson::from(&sig))?)?;
+    eprintln!("{} signature ({}) written to: {}", sig.algorithm, sig.key_fingerprint, out.display());
+    Ok(())
+}
+
+fn cmd_verify_sig(
+    file: &std::path::Path,
+    sig: Option<PathBuf>,
+    ed25519_pub: Option<PathBuf>,
+    ca: Option<PathBuf>,
+    gpg_homedir: Option<PathBuf>,
+) -> Result<()> {
+    let payload = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+    let sig_path = sig.unwrap_or_else(|| sig_path_for(file));
+    let sj: scuttle_signing::SignatureJson = serde_json::from_slice(&std::fs::read(&sig_path)
+        .with_context(|| format!("reading {}", sig_path.display()))?)?;
+    let s = scuttle_signing::SignatureResult::from(&sj);
+    let ok = match s.algorithm.as_str() {
+        "ed25519" => {
+            let p = ed25519_pub.ok_or_else(|| anyhow!("ed25519 signature: pass --ed25519-pub"))?;
+            let vk = scuttle_signing::load_ed25519_public(&p)?;
+            scuttle_signing::verify_ed25519_bytes(&payload, &s, &vk)?
+        }
+        "openpgp" => {
+            match scuttle_signing::verify_openpgp_bytes(&payload, &s, gpg_homedir.as_deref())? {
+                Some(fp) => { eprintln!("good OpenPGP signature by {fp}"); true }
+                None => false,
+            }
+        }
+        "x509-cms" => {
+            let ca = ca.ok_or_else(|| anyhow!("X.509 signature: pass --ca"))?;
+            scuttle_signing::verify_x509_bytes(&payload, &s, &ca)?
+        }
+        other => bail!("unknown signature algorithm '{other}'"),
+    };
+    if ok {
+        println!("signature OK ({}, key {})", s.algorithm, s.key_fingerprint);
+        Ok(())
+    } else {
+        println!("signature INVALID for {}", file.display());
+        std::process::exit(1);
+    }
 }
 
 fn cmd_serve(socket: &std::path::Path) -> Result<()> {
@@ -1198,27 +1543,28 @@ fn cmd_providers() -> Result<()> {
     Ok(())
 }
 
+/// Benchmark the CSPRNGs for `seconds` each and return the fastest.
+fn fastest_csprng(seconds: f64) -> Result<Arc<dyn PrngProvider>> {
+    let results = scuttle_benchmark::bench_prngs_for(&PrngRegistry::default(), seconds, 1 << 20, true);
+    let best = scuttle_benchmark::fastest(&results)
+        .ok_or_else(|| anyhow!("--prng=auto: no CSPRNG passed its self-test"))?;
+    eprintln!("scuttle: --prng=auto picked {} ({:.0} MB/s)", best.provider_name, best.throughput_mbps);
+    arc_for_prng_name(&best.provider_name)
+}
+
+/// Like `arc_for_prng_name`, with a benchmark time for `auto`.
+fn arc_for_prng_name_timed(name: &str, auto_seconds: Option<f64>) -> Result<Arc<dyn PrngProvider>> {
+    if name.eq_ignore_ascii_case("auto") {
+        return fastest_csprng(auto_seconds.unwrap_or(0.25));
+    }
+    arc_for_prng_name(name)
+}
+
 fn arc_for_prng_name(name: &str) -> Result<Arc<dyn PrngProvider>> {
-    Ok(match name.to_ascii_lowercase().as_str() {
-        // v0.1 legacy PRNGs:
-        "chacha20 (csprng)" | "chacha20" => Arc::new(scuttle_prng::ChaCha20Prng),
-        "aes-256-ctr (csprng)" | "aes-256-ctr" | "aes_ctr_prng" | "aes-ctr" => Arc::new(scuttle_prng::AesCtrPrng),
-        "isaac-64 (csprng)" | "isaac-64" | "isaac64" | "isaac" => Arc::new(scuttle_prng::Isaac64Prng),
-        "mersenne twister" | "mersenne" | "twister" | "mt19937" => Arc::new(scuttle_prng::Mt19937Prng),
-        "xoroshiro-256" | "xoroshiro256_prng" => Arc::new(scuttle_prng::Xoroshiro256Prng),
-        "splitmix64" => Arc::new(scuttle_prng::SplitMix64Prng),
-        "lagged fibonacci" | "add_lagg_fibonacci_prng" | "alfg" => Arc::new(scuttle_prng::AlfgPrng),
-        // v0.3 modern PRNGs:
-        "blake3-xof (csprng)" | "blake3-xof" | "blake3_xof" => Arc::new(scuttle_prng::Blake3XofPrng),
-        "xchacha20 (csprng)" | "xchacha20" => Arc::new(scuttle_prng::XChaCha20Prng),
-        "shake128 (csprng)" | "shake128" => Arc::new(scuttle_prng::Shake128Prng),
-        "shake256 (csprng)" | "shake256" => Arc::new(scuttle_prng::Shake256Prng),
-        "salsa20 (csprng)" | "salsa20" => Arc::new(scuttle_prng::Salsa20Prng),
-        // Legacy aliases:
-        "auto" => Arc::new(scuttle_prng::ChaCha20Prng),  // uses the fastest available CSPRNG
-        "default" | "manual" => Arc::new(scuttle_prng::ChaCha20Prng),
-        other => return Err(anyhow!("unknown PRNG name '{other}'")),
-    })
+    if name.eq_ignore_ascii_case("auto") {
+        return fastest_csprng(0.25);
+    }
+    scuttle_prng::arc_by_name(name).ok_or_else(|| anyhow!("unknown PRNG name '{name}'"))
 }
 
 fn print_legacy_help() {
@@ -1229,39 +1575,43 @@ Options:
   -V, --version            Prints the version number
   -v, --verbose            Prints more messages to the log
   -h, --help               Prints this help
-      --force              Also allow wiping of mounted devices (use --i-know-this-destroys-data)
-      --autonuke           Start wiping immediately (scuttle is always non-interactive)
-      --autopoweroff       Power off system on completion (no-op in scuttle)
-      --sync=NUM           Sync rate (no-op in scuttle; per-pass fdatasync is used)
-      --verify=TYPE        off | last | all  (default: last)
-      --directio           Force O_DIRECT 
-      --cachedio           Force cached I/O (the default)
+      --force              Allow wiping a device that is mounted or has mounted partitions
+      --autonuke           Accepted (scuttle wipe never prompts)
+      --autopoweroff       Power off the system when the wipe completes
+      --sync=NUM           fdatasync every NUM blocks (default: once per pass)
+      --verify=TYPE        off | last | all | spot | entire | statistical  (default: last)
+      --directio           Use O_DIRECT (bypass the page cache)
+      --cachedio           Use cached I/O (the default)
   -m, --method=METHOD      dod522022m|dod, dodshort|dod3pass, gutmann, ops2,
                            random|prng|stream, zero|quick, one, verify_zero,
                            verify_one, is5enh, bruce7, bmb
-  -P, --PDFreportpath=PATH Path to write PDF reports to (or 'noPDF')
+      --PDFreportpath=PATH Directory to write PDF reports to (or 'noPDF')
   -p, --prng=TYPE          mersenne|twister, isaac, isaac64, add_lagg_fibonacci_prng,
                            xoroshiro256_prng, splitmix64, aes_ctr_prng, chacha20
-      --prng=auto          Auto-select fastest PRNG (no-op; v0.3 will benchmark)
-      --prng=manual        Use built-in default PRNG (ChaCha20)
-      --prng-benchmark     Run PRNG benchmark and exit (no-op)
+      --prng=auto          Benchmark the CSPRNGs and use the fastest
+      --prng=manual        Use the built-in default PRNG (ChaCha20)
+      --prng-benchmark     Benchmark the PRNGs and exit
+      --prng-bench-seconds=N  Seconds per PRNG for the benchmark / auto
   -q, --quiet              Anonymize serial numbers
   -r, --rounds=NUM         Number of times to repeat the method (default: 1)
       --noblank            Do NOT blank disk after wipe
-      --nowait             Do NOT wait for a key before exiting (no-op)
-      --nosignals          Do NOT allow signals to interrupt (no-op)
-      --nogui              Do NOT show the GUI (scuttle has no GUI yet)
-      --nousb              Do NOT show or wipe USB devices 
-      --reverse            Reverse I/O direction 
-      --scatter            Scattered I/O order 
-      --no-retry-on-io-errors      
-      --no-abort-on-block-errors   
-      --pdftag             Add host-id tag to PDF 
-      --pdfduplex          PDF duplex mode 
-  -e, --exclude=DEVICES    Comma-separated list of devices to skip 
-  -l, --logfile=FILE       Log file (scheduled for a future release; logs go to stderr)
+      --nowait             Accepted (scuttle exits when the wipe ends)
+      --nosignals          Do NOT catch Ctrl-C/SIGTERM (no \"aborted\" certificate)
+      --nogui              Accepted (the interactive interface is `scuttle tui`)
+      --nousb              Refuse to wipe USB devices
+      --reverse            Write and verify from the last block to the first
+      --scatter            Write and verify blocks in a seeded random order
+      --no-retry-on-io-errors      Do not retry failing blocks (default: 2 retries)
+      --no-abort-on-block-errors   Record failing blocks and continue
+      --pdftag             Print a host identification tag on the PDF
+      --pdfduplex          Add a blank back page for double-sided printing
+  -e, --exclude=DEVICES    Comma-separated list of devices to refuse
+  -l, --logfile=FILE       Write log messages to FILE
 
-scuttle v0.2 also adds:
+Ctrl-C stops the wipe after the current block and writes an \"aborted\"
+certificate (exit status 130); a second Ctrl-C exits at once.
+
+scuttle also adds:
       --profile=NAME       Use a named profile (see `scuttle profiles`)
       --certificate=FMT    none|json|pdf|both  (default: json)
       --i-know-this-destroys-data  Required to wipe real block devices

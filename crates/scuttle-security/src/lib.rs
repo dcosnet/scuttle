@@ -1,6 +1,6 @@
 //! Layer 15 - Security Hardening.
 //!
-//! Per `docs/MANIFEST.md` §5 Layer 15 and v0.9 roadmap:
+//! Per `docs/MANIFEST.md` §5 Layer 15:
 //!   * Secure memory — allocate memory that is zeroed on drop, not paged to
 //!     swap, and not exposed via core dumps.
 //!   * Constant-time routines — `secure_memcmp` for comparing secrets without
@@ -13,9 +13,9 @@
 //!   * FIPS mode build flag — when enabled, only FIPS-eligible providers are
 //!     registered.
 //!
-//! v0.9 scope: all of the above. The FIPS mode flag is a compile-time
-//! `cfg(feature = "fips")` that restricts the PRNG/hash registries to
-//! FIPS-eligible providers.
+//! FIPS mode is the compile-time feature `fips` (`cargo build --features
+//! fips`): the PRNG and hash registries then hold FIPS-eligible providers
+//! only, the default PRNG becomes AES-256-CTR and other names are refused.
 
 use std::time::Instant;
 use thiserror::Error;
@@ -266,22 +266,20 @@ pub fn is_fips_mode() -> bool { true }
 #[cfg(not(feature = "fips"))]
 pub fn is_fips_mode() -> bool { false }
 
-/// Return a list of FIPS-eligible PRNG names.
+/// FIPS-eligible PRNG names (those tagged `fips_eligible`).
 pub fn fips_eligible_prngs() -> Vec<&'static str> {
-    // Per MANIFEST §4.5, FIPS-eligible providers have the `fips_eligible`
-    // capability tag.
-    vec![
-        "ChaCha20 (CSPRNG)",
-        "AES-256-CTR (CSPRNG)",
-        "BLAKE3-XOF (CSPRNG)",
-        "SHAKE128 (CSPRNG)",
-        "SHAKE256 (CSPRNG)",
-    ]
+    let r = scuttle_prng::PrngRegistry::default();
+    r.list().into_iter()
+        .filter(|n| r.by_name(n).map(|p| p.capabilities().contains(&scuttle_prng::caps::FIPS_ELIGIBLE)).unwrap_or(false))
+        .collect()
 }
 
-/// Return a list of FIPS-eligible hash names.
+/// FIPS-eligible hash names (the SHA-2 family).
 pub fn fips_eligible_hashes() -> Vec<&'static str> {
-    vec!["SHA-256", "SHA-512", "BLAKE3-256"]
+    let r = scuttle_hash::HashRegistry::default();
+    r.list().into_iter()
+        .filter(|n| r.by_name(n).map(|h| h.fips_eligible()).unwrap_or(false))
+        .collect()
 }
 
 /// Reproducible build verification: compute the SHA-256 of the current

@@ -4,10 +4,11 @@
 //! surface a uniform `NwipeDevice` descriptor to the rest of the framework.
 //! See `docs/MANIFEST.md` §5 Layer 1.
 //!
-//! v0.1 scope: Linux sysfs + /dev walking. NVMe, eMMC, SD, USB, SATA, SAS,
-//! loop, md, dm, virtio, pmem are detected by bus. Optional queries (SMART,
-//! wear level, HPA/DCO, sanitize capability) are limited backendbed to safe defaults
-//! — they are filled in by Layer 9 in v0.6.
+//! Linux sysfs + /dev walking. NVMe, eMMC, SD, USB, SATA, SAS, loop, md,
+//! dm, virtio and pmem are detected by bus. Enumeration only reads sysfs;
+//! the drive queries (SMART, wear level, HPA/DCO, secure-erase / sanitize
+//! support) need root and talk to the drive, so they are left at "unknown /
+//! unsupported" here and filled in by `scuttle_firmware::probe_capabilities`.
 
 use std::fs;
 use std::path::Path;
@@ -179,15 +180,15 @@ fn read_device(name: &str, dev_path: &str, sysfs: &str) -> Result<NwipeDevice, D
         physical_block_size,
         rotational,
         removable,
-        smart_health_ok: None,             // v0.6
-        wear_level_pct: None,              // v0.6
-        supports_ata_se: false,            // v0.6
-        supports_ata_se_enhanced: false,   // v0.6
-        supports_nvme_sanitize: false,     // v0.6
-        supports_nvme_format: false,       // v0.6
-        supports_scsi_sanitize: false,     // v0.6
-        hpa_present: false,                // v0.6
-        dco_present: false,                // v0.6
+        smart_health_ok: None,   // probe_capabilities
+        wear_level_pct: None,   // probe_capabilities
+        supports_ata_se: false,   // probe_capabilities
+        supports_ata_se_enhanced: false,   // probe_capabilities
+        supports_nvme_sanitize: false,   // probe_capabilities
+        supports_nvme_format: false,   // probe_capabilities
+        supports_scsi_sanitize: false,   // probe_capabilities
+        hpa_present: false,   // probe_capabilities
+        dco_present: false,   // probe_capabilities
         media_class: String::new(),        // filled by Layer 2
         sysfs_path: sysfs.to_string(),
         driver,
@@ -239,9 +240,101 @@ pub fn is_block_device(path: &Path) -> bool {
     fs::metadata(path).map(|m| m.file_type().is_block_device()).unwrap_or(false)
 }
 
+/// Describe a wipe target: the `/sys/block` descriptor of a block device,
+/// or a synthetic loopback descriptor for a regular file (tests, images).
+pub fn describe(path: &Path) -> Result<NwipeDevice, DeviceError> {
+    if is_block_device(path) {
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        return enumerate()?
+            .into_iter()
+            .find(|d| Path::new(&d.path) == path || Path::new(&d.path) == canon)
+            .ok_or_else(|| DeviceError::MissingSysfs(path.display().to_string()));
+    }
+    let meta = fs::metadata(path).map_err(|e| DeviceError::Io { path: path.display().to_string(), source: e })?;
+    if !meta.is_file() {
+        return Err(DeviceError::NotBlock(path.display().to_string()));
+    }
+    Ok(NwipeDevice {
+        path: path.to_string_lossy().to_string(),
+        model: "LoopbackFile".into(), serial: String::new(), wwn: String::new(),
+        firmware_rev: String::new(), bus: Bus::Loop,
+        size_bytes: meta.len(), logical_block_size: 512, physical_block_size: 512,
+        rotational: false, removable: false,
+        smart_health_ok: None, wear_level_pct: None,
+        supports_ata_se: false, supports_ata_se_enhanced: false,
+        supports_nvme_sanitize: false, supports_nvme_format: false,
+        supports_scsi_sanitize: false,
+        hpa_present: false, dco_present: false,
+        media_class: String::new(), sysfs_path: String::new(),
+        driver: String::new(),
+    })
+}
+
+/// If the block device `dev_name` (e.g. "sda") or one of its partitions is
+/// mounted or used as swap, return `(source, mount point)`.
+pub fn in_use(dev_name: &str) -> Option<(String, String)> {
+    if dev_name.is_empty() {
+        return None;
+    }
+    let mut names = vec![dev_name.to_string()];
+    if let Ok(rd) = fs::read_dir(format!("/sys/class/block/{dev_name}")) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with(dev_name) && e.path().join("partition").exists() {
+                names.push(n);
+            }
+        }
+    }
+    // Device-mapper / md holders (LVM, LUKS, RAID) also count as in use.
+    for n in names.clone() {
+        if let Ok(rd) = fs::read_dir(format!("/sys/class/block/{n}/holders")) {
+            if let Some(h) = rd.flatten().next() {
+                return Some((format!("/dev/{n}"), format!("held by {}", h.file_name().to_string_lossy())));
+            }
+        }
+    }
+    let base = |src: &str| -> Option<String> {
+        fs::canonicalize(src).ok()
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
+    };
+    let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+    for line in mounts.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(src), Some(dst)) = (it.next(), it.next()) else { continue };
+        if base(src).map(|n| names.contains(&n)).unwrap_or(false) {
+            return Some((src.to_string(), dst.to_string()));
+        }
+    }
+    let swaps = fs::read_to_string("/proc/swaps").unwrap_or_default();
+    for line in swaps.lines().skip(1) {
+        if let Some(src) = line.split_whitespace().next() {
+            if base(src).map(|n| names.contains(&n)).unwrap_or(false) {
+                return Some((src.to_string(), "swap".into()));
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn describe_regular_file_is_loopback() {
+        let p = std::env::temp_dir().join(format!("scuttle-describe-{}", std::process::id()));
+        fs::write(&p, vec![0u8; 4096]).unwrap();
+        let d = describe(&p).unwrap();
+        assert_eq!(d.bus, Bus::Loop);
+        assert_eq!(d.size_bytes, 4096);
+        fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn in_use_ignores_unknown_device() {
+        assert!(in_use("scuttle-no-such-device").is_none());
+        assert!(in_use("").is_none());
+    }
 
     #[test]
     fn format_size_known_values() {

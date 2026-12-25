@@ -86,11 +86,11 @@ impl NistConformanceReport {
             destroy_class: destroy,
             all_passed,
             notes: vec![
-                "Scuttle v1.0 implements all 18 layers of the manifest architecture.".into(),
-                "Firmware erase (Layer 9) supports ATA SE, NVMe Sanitize, SCSI Sanitize, TRIM, HPA/DCO.".into(),
+                format!("Scuttle v{} implements all 18 layers of the manifest architecture.", env!("CARGO_PKG_VERSION")),
+                "Firmware erase (Layer 9) supports ATA SE, NVMe Sanitize, SCSI Sanitize, eMMC Sanitize, PMEM crypto erase, TRIM, HPA/DCO.".into(),
                 "Verification (Layer 6) supports static, PRNG-stream, spot, block, and statistical modes.".into(),
                 "Audit (Layer 7) supports JSON, XML, CSV, HTML, YAML, and PDF certificate formats.".into(),
-                "Ed25519 signing is fully implemented; OpenPGP and X.509 are scheduled for a future release.".into(),
+                "Signing supports Ed25519, OpenPGP (gpg) and X.509 CMS (openssl).".into(),
             ],
         }
     }
@@ -122,8 +122,10 @@ pub struct LicenseInfo {
 /// CycloneDX SBOM.
 #[derive(Debug, Clone, Serialize)]
 pub struct Sbom {
-    pub bomFormat: String,
-    pub specVersion: String,
+    #[serde(rename = "bomFormat")]
+    pub bom_format: String,
+    #[serde(rename = "specVersion")]
+    pub spec_version: String,
     pub version: u32,
     pub metadata: SbomMetadata,
     pub components: Vec<SbomComponent>,
@@ -160,8 +162,8 @@ pub fn generate_sbom() -> Sbom {
         .collect();
 
     Sbom {
-        bomFormat: "CycloneDX".into(),
-        specVersion: "1.4".into(),
+        bom_format: "CycloneDX".into(),
+        spec_version: "1.4".into(),
         version: 1,
         metadata: SbomMetadata {
             timestamp: chrono::Utc::now().to_rfc3339(),
@@ -214,7 +216,7 @@ mod tests {
     #[test]
     fn sbom_has_components() {
         let sbom = generate_sbom();
-        assert_eq!(sbom.bomFormat, "CycloneDX");
+        assert_eq!(sbom.bom_format, "CycloneDX");
         assert!(sbom.components.len() >= 23);
         assert!(sbom.components.iter().all(|c| c.licenses[0].license.id == "GPL-2.0-or-later"));
     }

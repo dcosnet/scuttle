@@ -1,9 +1,9 @@
 //! AES-256-CTR (CSPRNG) — keystream PRNG backed by the `aes` + `ctr` crates.
 //!
-//! AES-256-CTR PRNG. Uses
-//! the `aes` crate's portable implementation here. Hardware-acceleration
-//! fast paths (AES-NI, ARMv8 CE) are scheduled for a future release per `docs/MANIFEST.md`
-//! §15.
+//! The `aes` crate detects AES-NI at run time on x86/x86-64 and uses it
+//! when present, falling back to its constant-time software version. On
+//! aarch64 the ARMv8 Crypto Extensions are used when built with
+//! `RUSTFLAGS="--cfg aes_armv8"`.
 
 use crate::{caps, PrngError, PrngProvider, PrngState};
 use aes::Aes256;
@@ -33,7 +33,7 @@ impl PrngProvider for AesCtrPrng {
     }
 
     fn self_test(&self) -> Result<(), PrngError> {
-        // NIST SP 800-38A F.5.1 — AES-128-CTR is the canonical test; we test
+        // NIST SP 800-38A F.5.1 — AES-128-CTR is the reference test; we test
         // AES-256-CTR instead with a hand-computed vector. The all-zero key +
         // zero nonce + zero counter produces keystream whose first block is
         // the AES-256 encryption of the all-zero block.

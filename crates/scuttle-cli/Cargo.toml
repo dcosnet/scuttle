@@ -3,11 +3,17 @@ name = "scuttle-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 description = "Layer 13 - CLI for scuttle (list / inspect / wipe / profiles)"
 
 [[bin]]
 name = "scuttle"
 path = "src/main.rs"
+
+[features]
+# FIPS build: FIPS-eligible PRNGs and hashes only.
+fips = ["scuttle-security/fips"]
 
 [dependencies]
 scuttle-core       = { workspace = true }

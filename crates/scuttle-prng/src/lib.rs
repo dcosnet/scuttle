@@ -16,7 +16,7 @@ pub mod splitmix64;
 pub mod xoroshiro256;
 pub mod alfg;
 pub mod aes_ctr;
-// v0.3 modern providers:
+// Modern providers:
 pub mod blake3_xof;
 pub mod xchacha20;
 pub mod shake;
@@ -29,7 +29,7 @@ pub use splitmix64::SplitMix64Prng;
 pub use xoroshiro256::Xoroshiro256Prng;
 pub use alfg::AlfgPrng;
 pub use aes_ctr::AesCtrPrng;
-// v0.3 modern providers:
+// Modern providers:
 pub use blake3_xof::Blake3XofPrng;
 pub use xchacha20::XChaCha20Prng;
 pub use shake::{Shake128Prng, Shake256Prng};
@@ -91,7 +91,7 @@ impl Default for PrngRegistry {
     fn default() -> Self {
         let mut r = Self { providers: Vec::new() };
         // Insertion order = priority order for `by_capability`.
-        // v0.1 legacy providers:
+        // Legacy providers:
         for p in [
             Box::new(ChaCha20Prng)    as Box<dyn PrngProvider>,
             Box::new(AesCtrPrng),
@@ -105,7 +105,7 @@ impl Default for PrngRegistry {
                 log::error!("PRNG self-test failed, skipping provider: {e}");
             }
         }
-        // v0.3 modern providers:
+        // Modern providers:
         for p in [
             Box::new(Blake3XofPrng)   as Box<dyn PrngProvider>,
             Box::new(XChaCha20Prng),
@@ -125,6 +125,10 @@ impl PrngRegistry {
     pub fn new() -> Self { Self::default() }
 
     pub fn register(&mut self, p: Box<dyn PrngProvider>) -> Result<(), PrngError> {
+        // A FIPS build (feature "fips") registers FIPS-eligible providers only.
+        if cfg!(feature = "fips") && !p.capabilities().contains(&caps::FIPS_ELIGIBLE) {
+            return Ok(());
+        }
         p.self_test()?;
         self.providers.push(p);
         Ok(())
@@ -150,6 +154,51 @@ impl PrngRegistry {
 /// Helper: read `n` bytes of seed material from the kernel CRNG.
 /// On Linux this uses getrandom(2); on other platforms it falls back to
 /// /dev/urandom.
+/// Look a provider up by its display name or a short alias (case ignored):
+/// "chacha20", "aes-256-ctr", "isaac64", "mt19937", "xoroshiro256",
+/// "splitmix64", "alfg", "blake3-xof", "xchacha20", "shake128", "shake256",
+/// "salsa20", and the legacy names (aes_ctr_prng, add_lagg_fibonacci_prng,
+/// xoroshiro256_prng, mersenne, twister, isaac).
+pub fn arc_by_name(name: &str) -> Option<std::sync::Arc<dyn PrngProvider>> {
+    let p = arc_by_name_any(name)?;
+    if cfg!(feature = "fips") && !p.capabilities().contains(&caps::FIPS_ELIGIBLE) {
+        return None;
+    }
+    Some(p)
+}
+
+/// The default PRNG for random passes: ChaCha20, or AES-256-CTR in a FIPS
+/// build.
+pub fn default_provider() -> std::sync::Arc<dyn PrngProvider> {
+    if cfg!(feature = "fips") {
+        std::sync::Arc::new(AesCtrPrng)
+    } else {
+        std::sync::Arc::new(ChaCha20Prng)
+    }
+}
+
+fn arc_by_name_any(name: &str) -> Option<std::sync::Arc<dyn PrngProvider>> {
+    use std::sync::Arc;
+    let n = name.to_ascii_lowercase();
+    let n = n.trim_end_matches(" (csprng)");
+    Some(match n {
+        "manual" | "default" => default_provider(),
+        "chacha20" => Arc::new(ChaCha20Prng),
+        "aes-256-ctr" | "aes_ctr_prng" | "aes-ctr" => Arc::new(AesCtrPrng),
+        "isaac-64" | "isaac64" | "isaac" => Arc::new(Isaac64Prng),
+        "mersenne twister" | "mersenne" | "twister" | "mt19937" => Arc::new(Mt19937Prng),
+        "xoroshiro-256" | "xoroshiro256" | "xoroshiro256_prng" => Arc::new(Xoroshiro256Prng),
+        "splitmix64" => Arc::new(SplitMix64Prng),
+        "lagged fibonacci" | "add_lagg_fibonacci_prng" | "alfg" => Arc::new(AlfgPrng),
+        "blake3-xof" | "blake3_xof" => Arc::new(Blake3XofPrng),
+        "xchacha20" => Arc::new(XChaCha20Prng),
+        "shake128" => Arc::new(Shake128Prng),
+        "shake256" => Arc::new(Shake256Prng),
+        "salsa20" => Arc::new(Salsa20Prng),
+        _ => return None,
+    })
+}
+
 pub fn read_entropy(out: &mut [u8]) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -175,25 +224,40 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(not(feature = "fips"))]
     fn registry_self_tests_all_pass() {
         let r = PrngRegistry::default();
         let names = r.list();
-        // v0.1 legacy providers:
-        assert!(names.contains(&"ChaCha20 (CSPRNG)"));
-        assert!(names.contains(&"AES-256-CTR (CSPRNG)"));
-        assert!(names.contains(&"ISAAC-64 (CSPRNG)"));
-        assert!(names.contains(&"Mersenne Twister"));
-        assert!(names.contains(&"XORoshiro-256"));
-        assert!(names.contains(&"SplitMix64"));
-        assert!(names.contains(&"Lagged Fibonacci"));
-        // v0.3 modern providers:
-        assert!(names.contains(&"BLAKE3-XOF (CSPRNG)"));
-        assert!(names.contains(&"XChaCha20 (CSPRNG)"));
-        assert!(names.contains(&"SHAKE128 (CSPRNG)"));
-        assert!(names.contains(&"SHAKE256 (CSPRNG)"));
-        assert!(names.contains(&"Salsa20 (CSPRNG)"));
-        // Total count:
-        assert_eq!(names.len(), 12, "expected 12 PRNG providers (7 legacy + 5 modern), got {}", names.len());
+        for n in [
+            "ChaCha20 (CSPRNG)", "AES-256-CTR (CSPRNG)", "ISAAC-64 (CSPRNG)",
+            "Mersenne Twister", "XORoshiro-256", "SplitMix64", "Lagged Fibonacci",
+            "BLAKE3-XOF (CSPRNG)", "XChaCha20 (CSPRNG)", "SHAKE128 (CSPRNG)",
+            "SHAKE256 (CSPRNG)", "Salsa20 (CSPRNG)",
+        ] {
+            assert!(names.contains(&n), "missing {n}");
+        }
+        assert_eq!(names.len(), 12, "expected 12 PRNG providers, got {}", names.len());
+    }
+
+    #[test]
+    #[cfg(feature = "fips")]
+    fn fips_registry_holds_only_eligible_providers() {
+        let r = PrngRegistry::default();
+        let mut names = r.list();
+        names.sort();
+        assert_eq!(names, vec!["AES-256-CTR (CSPRNG)", "SHAKE128 (CSPRNG)", "SHAKE256 (CSPRNG)"]);
+        assert!(arc_by_name("chacha20").is_none());
+        assert_eq!(default_provider().name(), "AES-256-CTR (CSPRNG)");
+    }
+
+    #[test]
+    fn arc_by_name_covers_every_registered_provider() {
+        let r = PrngRegistry::default();
+        for name in r.list() {
+            let p = arc_by_name(name).unwrap_or_else(|| panic!("no alias for {name}"));
+            assert_eq!(p.name(), name);
+        }
+        assert!(arc_by_name("nonsense").is_none());
     }
 
     #[test]

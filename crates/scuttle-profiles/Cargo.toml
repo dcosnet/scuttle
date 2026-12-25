@@ -3,6 +3,8 @@ name = "scuttle-profiles"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 description = "Legacy and Modern profile catalog for scuttle (v0.2: legacy profiles only)"
 
 [dependencies]

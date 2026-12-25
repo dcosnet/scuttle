@@ -35,7 +35,7 @@ impl NistClass {
     }
 }
 
-/// Firmware-level purge method, dispatched by Layer 9 (v0.6).
+/// Firmware-level purge method, dispatched by Layer 9 (scuttle-firmware).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PurgeMethod {
     None,
@@ -46,6 +46,19 @@ pub enum PurgeMethod {
     NvmeSanitizeOverwrite,
     ScsiSanitize,
     PmemCryptoErase,
+    /// eMMC SANITIZE (JEDEC eMMC 4.5+), via mmc-utils.
+    MmcSanitize,
+}
+
+/// Zoned model reported by the kernel: "none", "host-aware" or
+/// "host-managed". Drive-managed SMR drives report "none".
+pub fn zoned_model(dev: &NwipeDevice) -> String {
+    if dev.sysfs_path.is_empty() {
+        return "none".into();
+    }
+    std::fs::read_to_string(format!("{}/queue/zoned", dev.sysfs_path))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "none".into())
 }
 
 /// The output of Layer 2 — a classification + NIST recommendation.
@@ -113,16 +126,28 @@ pub fn classify(dev: &NwipeDevice) -> Result<MediaDescriptor, MediaError> {
             )
         },
 
-        Bus::Sata | Bus::Sas | Bus::Usb if dev.rotational => (
-            "hdd_cmr".into(), "cmr".into(),
-            true, false, PurgeMethod::None, false,
-            format!(
-                "Rotational HDD at {} ({}). Overwrite (NIST Clear) is sufficient for \
-                 sanitization; no firmware purge command is required. SMR detection \
-                 (host-managed vs host-aware) is scheduled for a future release; assuming CMR.",
-                dev.path, dev.bus.as_str(),
-            ),
-        ),
+        Bus::Sata | Bus::Sas | Bus::Usb if dev.rotational => {
+            let zoned = zoned_model(dev);
+            let (class, sub, note) = match zoned.as_str() {
+                "host-managed" => ("hdd_smr", "smr_host_managed",
+                    "Host-managed SMR: every pass resets the zones and then writes them \
+                     sequentially with direct I/O."),
+                "host-aware" => ("hdd_smr", "smr_host_aware",
+                    "Host-aware SMR: accepts ordinary overwrites."),
+                _ => ("hdd_cmr", "cmr",
+                    "No host-visible zones (CMR, or drive-managed SMR, which accepts \
+                     ordinary overwrites)."),
+            };
+            (
+                class.into(), sub.into(),
+                true, false, PurgeMethod::None, false,
+                format!(
+                    "Rotational HDD at {} ({}). Overwrite (NIST Clear) is sufficient for \
+                     sanitization; no firmware purge command is required. {note}",
+                    dev.path, dev.bus.as_str(),
+                ),
+            )
+        }
 
         // SATA/SAS/USB with no rotational signal — assume flash.
         Bus::Sata | Bus::Sas | Bus::Usb => (
@@ -135,13 +160,25 @@ pub fn classify(dev: &NwipeDevice) -> Result<MediaDescriptor, MediaError> {
             ),
         ),
 
-        // eMMC / SD / UFS — flash; Purge via vendor sanitize or TRIM+overwrite.
-        Bus::Mmc | Bus::Sd | Bus::Ufs => (
+        // eMMC: SANITIZE purges unmapped blocks; overwrite first, sanitize after.
+        Bus::Mmc => (
+            "mmc".into(), "embedded_flash".into(),
+            true, false, PurgeMethod::MmcSanitize, true,
+            format!(
+                "Embedded flash at {} (mmc). Overwrite is the Clear; eMMC SANITIZE \
+                 (mmc-utils) also purges blocks the card has unmapped, when the card \
+                 supports it.",
+                dev.path,
+            ),
+        ),
+        // SD / UFS: no host-side sanitize scuttle can drive; overwrite is the Clear.
+        Bus::Sd | Bus::Ufs => (
             format!("{}", dev.bus.as_str()), "embedded_flash".into(),
             true, false, PurgeMethod::None, true,
             format!(
-                "Embedded flash at {} ({}). TRIM + overwrite is the practical Clear; \
-                 vendor-specific sanitize commands (if any) are scheduled for a future release.",
+                "Embedded flash at {} ({}). Overwrite is the Clear. SD cards have no \
+                 sanitize command, and UFS purge needs the vendor's device-management \
+                 tool; for Purge-level assurance destroy the card.",
                 dev.path, dev.bus.as_str(),
             ),
         ),

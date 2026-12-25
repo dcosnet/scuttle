@@ -3,7 +3,12 @@ name = "scuttle-security"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 description = "Layer 15 - Security hardening (secure memory, constant-time, KAT self-tests, RNG health, FIPS mode)"
+
+[features]
+fips = ["scuttle-prng/fips", "scuttle-hash/fips"]
 
 [dependencies]
 scuttle-prng = { workspace = true }

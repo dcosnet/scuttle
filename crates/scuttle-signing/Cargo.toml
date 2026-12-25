@@ -3,7 +3,9 @@ name = "scuttle-signing"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Layer 7 - Audit record signing (Ed25519, OpenPGP stub, X.509 stub)"
+rust-version.workspace = true
+repository.workspace = true
+description = "Layer 7 - Audit record signing (Ed25519, OpenPGP via gpg, X.509 CMS via openssl)"
 
 [dependencies]
 scuttle-audit = { workspace = true }

@@ -20,10 +20,24 @@ use scuttle_methods::{by_name, zero};
 use scuttle_prng::{PrngRegistry, ChaCha20Prng, PrngProvider};
 use scuttle_verify::VerifyLevel;
 
-fn temp_dir() -> PathBuf {
+/// A scratch directory removed when the test ends (pass or panic).
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path { &self.0 }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_dir() -> TempDir {
     let p = std::env::temp_dir().join(format!("scuttle-it-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&p).unwrap();
-    p
+    TempDir(p)
 }
 
 fn fake_dev(path: &std::path::Path, size: u64) -> NwipeDevice {
@@ -136,8 +150,10 @@ fn dod_522022m_7_passes() {
     let outcome = run(&path, &dev, &media, &method, &Sha512, &prng_reg, &opts).unwrap();
     assert!(outcome.ok);
     assert_eq!(outcome.audit.method_label, "DoD 5220.22-M");
-    assert_eq!(outcome.audit.passes.len(), 7);
-    assert_eq!(outcome.audit.bytes_written, size * 7);
+    // 7 method passes, then the final zero blank (no --noblank).
+    assert_eq!(outcome.audit.passes.len(), 8);
+    assert_eq!(outcome.audit.passes[7].kind, "final_zero");
+    assert_eq!(outcome.audit.bytes_written, size * 8);
 }
 
 #[test]
@@ -156,16 +172,13 @@ fn gutmann_35_passes() {
     let outcome = run(&path, &dev, &media, &method, &Sha256, &prng_reg, &opts).unwrap();
     assert!(outcome.ok);
     assert_eq!(outcome.audit.method_label, "Gutmann Wipe");
-    assert_eq!(outcome.audit.passes.len(), 35);
+    assert_eq!(outcome.audit.passes.len(), 36, "35 passes + final blank");
 }
 
 #[test]
 fn every_pass_verify_catches_corruption() {
-    // Wipe a file with the zero method, then corrupt the file mid-wipe
-    // (this is hard to do mid-wipe; instead we run the wipe, then corrupt,
-    // then run a final-pass verify and check that the audit reflects failure).
-    //
-    // For v0.1 we just verify that "every" verify level works on a clean wipe.
+    // Corrupt the device right after pass 1 has been written, before its
+    // verification reads it back; the audit must then report failure.
     let dir = temp_dir();
     let path = dir.join("every.bin");
     let size = 128 * 1024;
@@ -176,15 +189,33 @@ fn every_pass_verify_catches_corruption() {
     let prng_reg = PrngRegistry::default();
     let prng: Arc<dyn PrngProvider> = Arc::new(ChaCha20Prng);
     let method = by_name("random", prng).unwrap();
-    let opts = JobOptions { verify: VerifyLevel::EveryPass, ..Default::default() };
-    let outcome = run(&path, &dev, &media, &method, &Sha256, &prng_reg, &opts).unwrap();
+
+    let clean = JobOptions { verify: VerifyLevel::EveryPass, ..Default::default() };
+    let outcome = run(&path, &dev, &media, &method, &Sha256, &prng_reg, &clean).unwrap();
     assert!(outcome.ok);
-    assert!(outcome.audit.passes[0].verify.is_some());
-    assert!(outcome.audit.passes[0].verify.as_ref().unwrap().ok);
+    assert!(outcome.audit.passes.iter().all(|p| p.verify.as_ref().unwrap().ok));
+
+    let target = path.clone();
+    let corrupt = JobOptions {
+        verify: VerifyLevel::EveryPass,
+        on_progress: Some(Arc::new(move |p: &scuttle_core::Progress| {
+            if p.pass_index == 1 && p.phase == scuttle_core::Phase::Write && p.bytes_done == p.bytes_total {
+                use std::os::unix::fs::FileExt;
+                let f = fs::OpenOptions::new().write(true).open(&target).unwrap();
+                f.write_all_at(&[0x5A; 4096], 8192).unwrap();
+            }
+        })),
+        ..Default::default()
+    };
+    let outcome = run(&path, &dev, &media, &method, &Sha256, &prng_reg, &corrupt).unwrap();
+    assert!(!outcome.ok);
+    assert_eq!(outcome.audit.result, "failure");
+    let v = outcome.audit.passes[0].verify.as_ref().unwrap();
+    assert!(!v.ok);
 }
 
 #[test]
-fn audit_canonical_json_is_deterministic() {
+fn audit_sorted_json_is_deterministic() {
     let dir = temp_dir();
     let path = dir.join("canon.bin");
     let size = 64 * 1024;
@@ -195,9 +226,9 @@ fn audit_canonical_json_is_deterministic() {
     let prng_reg = PrngRegistry::default();
     let opts = JobOptions::default();
     let outcome = run(&path, &dev, &media, &zero(), &Sha256, &prng_reg, &opts).unwrap();
-    let json1 = outcome.audit.to_canonical_json().unwrap();
-    let json2 = outcome.audit.to_canonical_json().unwrap();
-    assert_eq!(json1, json2, "canonical JSON must be deterministic");
+    let json1 = outcome.audit.to_sorted_json().unwrap();
+    let json2 = outcome.audit.to_sorted_json().unwrap();
+    assert_eq!(json1, json2, "sorted-key JSON must be deterministic");
 
     // First key (alphabetically) should be "avg_bandwidth_mbps" — proves sorted keys.
     let trimmed = json1.trim_start_matches('{').trim_start();
@@ -209,7 +240,7 @@ fn audit_canonical_json_is_deterministic() {
 }
 
 // ===========================================================================
-// v0.2 tests: profile-driven wipe + PDF certificate
+// Profile-driven wipe + PDF certificate
 // ===========================================================================
 
 #[test]
@@ -232,7 +263,7 @@ fn profile_legacy_dod_runs_full_7_passes() {
     let outcome = run(&path, &dev, &media, method, &Sha256, &prng_reg, &opts).unwrap();
     assert!(outcome.ok);
     assert_eq!(outcome.audit.method_label, "DoD 5220.22-M");
-    assert_eq!(outcome.audit.passes.len(), 7);
+    assert_eq!(outcome.audit.passes.len(), 8, "7 passes + final blank");
 }
 
 #[test]
@@ -259,7 +290,7 @@ fn profile_legacy_gutmann_runs_35_passes() {
     let opts = JobOptions { io_block: 32 * 1024, ..Default::default() };
     let outcome = run(&path, &dev, &media, method, &Blake3, &prng_reg, &opts).unwrap();
     assert!(outcome.ok);
-    assert_eq!(outcome.audit.passes.len(), 35);
+    assert_eq!(outcome.audit.passes.len(), 36, "35 passes + final blank");
 }
 
 #[test]
@@ -313,7 +344,7 @@ fn pdf_certificate_records_failure_too() {
 
 #[test]
 fn all_nine_legacy_profiles_load() {
-    // v0.2 had 9; v0.4 has 20 (9 legacy + 11 modern).
+    // 20 profiles: 9 legacy + 11 modern.
     let names = scuttle_profiles::list();
     assert_eq!(names.len(), 20, "expected 20 profiles (9 legacy + 11 modern), got {}", names.len());
     let legacy = scuttle_profiles::list_legacy();
